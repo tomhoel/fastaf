@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>FastAF</title>
+<style>
+  *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+
+  :root {
+    --bg: #0a0a0a;
+    --card: #141414;
+    --log-bg: #1a1a1a;
+    --border: #1e1e1e;
+    --accent: #3b82f6;
+    --accent-dim: rgba(59, 130, 246, 0.15);
+    --text: #e4e4e7;
+    --text-muted: #71717a;
+    --green: #22c55e;
+    --red: #ef4444;
+    --yellow: #eab308;
+    --mono: 'SF Mono', 'Cascadia Code', 'Fira Code', Consolas, 'Liberation Mono', monospace;
+    --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  }
+
+  html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+    padding: 16px 24px;
+    gap: 16px;
+  }
+
+  /* ── Header ────────────────────────────────────── */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 0;
+    flex-shrink: 0;
+  }
+
+  .logo {
+    font-family: var(--mono);
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.5px;
+    user-select: none;
+  }
+  .logo .af { color: var(--accent); }
+
+  .status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-family: var(--mono);
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--red);
+    transition: background 0.3s ease;
+    flex-shrink: 0;
+  }
+  .status-dot.connected { background: var(--green); }
+  .status-dot.running {
+    background: var(--green);
+    animation: pulse 1.5s ease-in-out infinite;
+  }
+
+  @keyframes pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.5); }
+    50% { box-shadow: 0 0 0 6px rgba(34, 197, 94, 0); }
+  }
+
+  /* ── Controls Card ─────────────────────────────── */
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 20px;
+    flex-shrink: 0;
+  }
+
+  .controls-label {
+    font-size: 11px;
+    font-family: var(--mono);
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .slider-wrap {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    flex: 1;
+    height: 4px;
+    background: var(--border);
+    border-radius: 2px;
+    outline: none;
+    cursor: pointer;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: none;
+    cursor: pointer;
+    transition: box-shadow 0.2s ease;
+  }
+  input[type="range"]::-webkit-slider-thumb:hover {
+    box-shadow: 0 0 0 4px var(--accent-dim);
+  }
+  input[type="range"]::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: none;
+    cursor: pointer;
+  }
+  input[type="range"]::-moz-range-track {
+    height: 4px;
+    background: var(--border);
+    border-radius: 2px;
+    border: none;
+  }
+
+  .wpm-value {
+    font-family: var(--mono);
+    font-size: 18px;
+    font-weight: 600;
+    min-width: 48px;
+    text-align: right;
+    color: var(--text);
+  }
+
+  .btn {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    padding: 10px 28px;
+    border-radius: 8px;
+    border: 2px solid var(--accent);
+    background: var(--accent);
+    color: #fff;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    white-space: nowrap;
+    user-select: none;
+  }
+  .btn:hover { background: #2563eb; border-color: #2563eb; }
+  .btn:active { transform: scale(0.97); }
+
+  .btn.stop {
+    background: transparent;
+    border-color: var(--red);
+    color: var(--red);
+  }
+  .btn.stop:hover {
+    background: rgba(239, 68, 68, 0.1);
+  }
+
+  /* ── Stats Grid ────────────────────────────────── */
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .stat-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .stat-label {
+    font-size: 10px;
+    font-family: var(--mono);
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    color: var(--text-muted);
+  }
+
+  .stat-value {
+    font-family: var(--mono);
+    font-size: 32px;
+    font-weight: 700;
+    line-height: 1;
+    color: var(--text);
+    transition: color 0.3s ease, transform 0.15s ease;
+  }
+
+  .stat-value.accent { color: var(--accent); }
+  .stat-value.bump { transform: scale(1.05); }
+
+  /* ── Log Panel ─────────────────────────────────── */
+  .log-panel {
+    flex: 1;
+    min-height: 200px;
+    display: flex;
+    flex-direction: column;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .log-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .log-title {
+    font-size: 11px;
+    font-family: var(--mono);
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--text-muted);
+  }
+
+  .log-count {
+    font-size: 11px;
+    font-family: var(--mono);
+    color: var(--text-muted);
+  }
+
+  .log-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 0;
+    background: var(--log-bg);
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.7;
+  }
+
+  /* Custom scrollbar */
+  .log-body::-webkit-scrollbar { width: 6px; }
+  .log-body::-webkit-scrollbar-track { background: transparent; }
+  .log-body::-webkit-scrollbar-thumb {
+    background: #2a2a2a;
+    border-radius: 3px;
+  }
+  .log-body::-webkit-scrollbar-thumb:hover { background: #3a3a3a; }
+  .log-body { scrollbar-width: thin; scrollbar-color: #2a2a2a transparent; }
+
+  .log-line {
+    padding: 1px 16px;
+    animation: fadeIn 0.2s ease;
+  }
+
+  .log-line .ts {
+    color: var(--text-muted);
+    margin-right: 10px;
+    user-select: none;
+  }
+
+  .log-line.info .msg { color: var(--text); }
+  .log-line.success .msg { color: var(--green); }
+  .log-line.error .msg { color: var(--red); }
+  .log-line.warning .msg { color: var(--yellow); }
+
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(2px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ── Responsive ────────────────────────────────── */
+  @media (max-width: 900px) {
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .controls { flex-wrap: wrap; }
+    .slider-wrap { order: 3; width: 100%; flex: none; }
+    .stat-value { font-size: 26px; }
+  }
+
+  @media (max-width: 600px) {
+    body { padding: 12px 14px; gap: 12px; }
+    .stat-value { font-size: 22px; }
+  }
+</style>
+</head>
+<body>
+
+  <!-- Header -->
+  <div class="header">
+    <div class="logo">Fast<span class="af">AF</span></div>
+    <div class="status">
+      <span class="status-dot" id="statusDot"></span>
+      <span id="statusText">Disconnected</span>
+    </div>
+  </div>
+
+  <!-- Controls -->
+  <div class="controls">
+    <span class="controls-label">WPM</span>
+    <div class="slider-wrap">
+      <input type="range" id="wpmSlider" min="20" max="200" value="80" step="5">
+      <span class="wpm-value" id="wpmDisplay">80</span>
+    </div>
+    <button class="btn" id="actionBtn" onclick="toggleBot()">Start</button>
+  </div>
+
+  <!-- Stats -->
+  <div class="stats">
+    <div class="stat-card">
+      <span class="stat-label">Target WPM</span>
+      <span class="stat-value accent" id="statTarget">80</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-label">Actual WPM</span>
+      <span class="stat-value" id="statActual">0</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-label">Words Typed</span>
+      <span class="stat-value" id="statWords">0</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-label">Time Left</span>
+      <span class="stat-value" id="statTime">--:--</span>
+    </div>
+  </div>
+
+  <!-- Log Panel -->
+  <div class="log-panel">
+    <div class="log-header">
+      <span class="log-title">Log</span>
+      <span class="log-count" id="logCount">0 lines</span>
+    </div>
+    <div class="log-body" id="logBody"></div>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ── Elements ──────────────────────────────────
+  const wpmSlider  = document.getElementById('wpmSlider');
+  const wpmDisplay = document.getElementById('wpmDisplay');
+  const actionBtn  = document.getElementById('actionBtn');
+  const statusDot  = document.getElementById('statusDot');
+  const statusText = document.getElementById('statusText');
+  const statTarget = document.getElementById('statTarget');
+  const statActual = document.getElementById('statActual');
+  const statWords  = document.getElementById('statWords');
+  const statTime   = document.getElementById('statTime');
+  const logBody    = document.getElementById('logBody');
+  const logCount   = document.getElementById('logCount');
+
+  const MAX_LOG_LINES = 500;
+  let ws = null;
+  let running = false;
+  let lineCount = 0;
+
+  // ── Slider ────────────────────────────────────
+  wpmSlider.addEventListener('input', function () {
+    wpmDisplay.textContent = this.value;
+    statTarget.textContent = this.value;
+    bumpStat(statTarget);
+  });
+
+  // ── Button ────────────────────────────────────
+  function toggleBot() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (running) {
+      ws.send(JSON.stringify({ type: 'stop' }));
+    } else {
+      ws.send(JSON.stringify({ type: 'start', wpm: parseInt(wpmSlider.value, 10) }));
+    }
+  }
+
+  // Expose to onclick
+  window.toggleBot = toggleBot;
+
+  // ── Stat bump animation ───────────────────────
+  function bumpStat(el) {
+    el.classList.add('bump');
+    setTimeout(function () { el.classList.remove('bump'); }, 150);
+  }
+
+  // ── Logging ───────────────────────────────────
+  function addLog(msg, level) {
+    level = level || 'info';
+    var line = document.createElement('div');
+    line.className = 'log-line ' + level;
+
+    var now = new Date();
+    var ts = pad(now.getHours()) + ':' + pad(now.getMinutes()) + ':' + pad(now.getSeconds());
+
+    line.innerHTML = '<span class="ts">' + ts + '</span><span class="msg">' + escapeHtml(msg) + '</span>';
+    logBody.appendChild(line);
+    lineCount++;
+
+    // Trim old lines
+    while (logBody.children.length > MAX_LOG_LINES) {
+      logBody.removeChild(logBody.firstChild);
+      lineCount = MAX_LOG_LINES;
+    }
+
+    logCount.textContent = lineCount + (lineCount === 1 ? ' line' : ' lines');
+
+    // Auto-scroll
+    logBody.scrollTop = logBody.scrollHeight;
+  }
+
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+
+  function escapeHtml(str) {
+    var div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
+  }
+
+  // ── Status UI ─────────────────────────────────
+  function setStatus(connected, isRunning) {
+    running = isRunning;
+
+    statusDot.className = 'status-dot';
+    if (connected && isRunning) {
+      statusDot.classList.add('running');
+      statusText.textContent = 'Running';
+      actionBtn.textContent = 'Stop';
+      actionBtn.classList.add('stop');
+    } else if (connected) {
+      statusDot.classList.add('connected');
+      statusText.textContent = 'Connected';
+      actionBtn.textContent = 'Start';
+      actionBtn.classList.remove('stop');
+    } else {
+      statusText.textContent = 'Disconnected';
+      actionBtn.textContent = 'Start';
+      actionBtn.classList.remove('stop');
+    }
+  }
+
+  // ── WebSocket ─────────────────────────────────
+  function connect() {
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(proto + '//' + location.host + '/ws');
+
+    ws.onopen = function () {
+      setStatus(true, false);
+      addLog('Connected to server', 'success');
+    };
+
+    ws.onclose = function () {
+      setStatus(false, false);
+      addLog('Disconnected. Reconnecting in 2s...', 'warning');
+      setTimeout(connect, 2000);
+    };
+
+    ws.onerror = function () {
+      // onclose will fire after this
+    };
+
+    ws.onmessage = function (evt) {
+      var data;
+      try { data = JSON.parse(evt.data); } catch (e) { return; }
+
+      switch (data.type) {
+        case 'log':
+          addLog(data.msg, data.level || 'info');
+          break;
+
+        case 'stats':
+          if (data.wpm !== undefined) {
+            statActual.textContent = data.wpm;
+            bumpStat(statActual);
+          }
+          if (data.words !== undefined) {
+            statWords.textContent = data.words;
+            bumpStat(statWords);
+          }
+          if (data.timeLeft !== undefined) {
+            statTime.textContent = data.timeLeft;
+            bumpStat(statTime);
+          }
+          break;
+
+        case 'status':
+          setStatus(data.connected, data.running);
+          break;
+      }
+    };
+  }
+
+  // ── Init ──────────────────────────────────────
+  addLog('FastAF dashboard loaded', 'info');
+  connect();
+
+})();
+</script>
+</body>
+</html>
