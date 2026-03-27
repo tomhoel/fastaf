@@ -29,7 +29,7 @@ class BotStats:
 class TypingBot:
     def __init__(self, config: Config, log_callback=None):
         self.config = config
-        self.log = log_callback if log_callback is not None else lambda msg: None
+        self.log = log_callback if log_callback is not None else lambda msg, level="info": None
         self.stats = BotStats()
         self._stop_requested = False
         self._browser = None
@@ -71,11 +71,11 @@ class TypingBot:
                 await self._page.goto(self.config.test_url)
                 self.log(f"Navigated to test URL: {self.config.test_url}")
 
-            self.log("Browser connection established successfully")
+            self.log("Browser connection established successfully", "success")
             return True
 
         except Exception as e:
-            self.log(f"Connection error: {e}")
+            self.log(f"Connection error: {e}", "error")
             return False
 
     async def _dismiss_popups(self):
@@ -195,7 +195,7 @@ class TypingBot:
         try:
             await self._page.click("#inputfield")
         except Exception as e:
-            self.log(f"Could not focus input field: {e}")
+            self.log(f"Could not focus input field: {e}", "error")
 
         self.log(f"Starting typing at target {self.config.target_wpm} WPM")
 
@@ -209,11 +209,11 @@ class TypingBot:
             time_left = await self._get_time_left()
 
             if time_left == "0:00":
-                self.log("Test ended (timer reached 0:00).")
+                self.log("Test ended (timer reached 0:00).", "success")
                 break
 
             if current_index >= len(words):
-                self.log("Word index out of range, stopping.")
+                self.log("Word index out of range, stopping.", "warning")
                 break
 
             word = words[current_index]
