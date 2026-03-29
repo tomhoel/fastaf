@@ -141,7 +141,7 @@ class Server:
     def start(self):
         web.run_app(
             self._app,
-            host="localhost",
+            host="127.0.0.1",
             port=self.config.server_port,
             print=None,
         )

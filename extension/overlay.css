@@ -1,0 +1,285 @@
+#fastaf-overlay {
+  position: fixed;
+  top: 16px;
+  right: 16px;
+  z-index: 999999;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  background: #0a0a0a;
+  border: 1px solid #262626;
+  border-radius: 12px;
+  padding: 16px;
+  width: 340px;
+  color: #e5e5e5;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+  user-select: none;
+  cursor: move;
+}
+
+#fastaf-overlay * {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+#fastaf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+#fastaf-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  color: #fff;
+}
+
+#fastaf-mode-badge {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #1e3a5f;
+  color: #60a5fa;
+  letter-spacing: 0.5px;
+}
+
+#fastaf-ocr-status {
+  font-size: 10px;
+  color: #a3a3a3;
+  text-align: center;
+  padding: 6px 0;
+  font-family: "SF Mono", "Cascadia Code", "Consolas", monospace;
+}
+
+#fastaf-manual-words {
+  width: 100%;
+  background: #141414;
+  color: #e5e5e5;
+  border: 1px solid #333;
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 11px;
+  font-family: inherit;
+  resize: vertical;
+  outline: none;
+  margin: 6px 0;
+}
+
+#fastaf-manual-words:focus {
+  border-color: #3b82f6;
+}
+
+#fastaf-manual-words::placeholder {
+  color: #525252;
+  font-size: 10px;
+}
+
+#fastaf-status {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #525252;
+  transition: background 0.2s;
+}
+
+#fastaf-status.running {
+  background: #22c55e;
+  box-shadow: 0 0 6px #22c55e80;
+}
+
+#fastaf-wpm-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+#fastaf-wpm-label {
+  font-size: 11px;
+  color: #a3a3a3;
+  min-width: 30px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#fastaf-wpm-slider {
+  flex: 1;
+  appearance: none;
+  height: 4px;
+  background: #262626;
+  border-radius: 2px;
+  outline: none;
+}
+
+#fastaf-wpm-slider::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #3b82f6;
+  cursor: pointer;
+  border: 2px solid #0a0a0a;
+}
+
+#fastaf-wpm-value {
+  font-size: 11px;
+  color: #a3a3a3;
+  min-width: 24px;
+  font-variant-numeric: tabular-nums;
+}
+
+#fastaf-mode-hint {
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+  text-align: center;
+  margin-bottom: 6px;
+  min-height: 14px;
+  text-transform: uppercase;
+}
+
+#fastaf-btn {
+  width: 100%;
+  padding: 8px;
+  border: none;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s;
+  background: #3b82f6;
+  color: #fff;
+  margin-bottom: 12px;
+}
+
+#fastaf-btn:hover {
+  background: #2563eb;
+}
+
+#fastaf-btn.stop {
+  background: #dc2626;
+}
+
+#fastaf-btn.stop:hover {
+  background: #b91c1c;
+}
+
+#fastaf-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.fastaf-stat {
+  background: #141414;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.fastaf-stat-value {
+  font-size: 18px;
+  font-weight: 700;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+  font-family: "SF Mono", "Cascadia Code", "Consolas", monospace;
+}
+
+.fastaf-stat-label {
+  font-size: 10px;
+  color: #737373;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  margin-top: 2px;
+}
+
+/* ── Keyboard ──────────────────────────────────────────────── */
+
+#fastaf-keyboard {
+  background: #111;
+  border-radius: 8px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: center;
+}
+
+.fastaf-kb-row {
+  display: flex;
+  gap: 3px;
+  justify-content: center;
+}
+
+.fastaf-key {
+  width: 24px;
+  height: 26px;
+  background: #1a1a1a;
+  border: 1px solid #333;
+  border-bottom: 2px solid #222;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 600;
+  color: #888;
+  font-family: "SF Mono", "Cascadia Code", "Consolas", monospace;
+  transition: background 0.06s, color 0.06s, border-color 0.06s, transform 0.06s;
+  text-transform: uppercase;
+}
+
+.fastaf-key.active {
+  background: #3b82f6;
+  color: #fff;
+  border-color: #2563eb;
+  border-bottom-color: #1d4ed8;
+  transform: translateY(1px);
+  box-shadow: 0 0 8px #3b82f640;
+}
+
+.fastaf-key.space {
+  width: 120px;
+}
+
+.fastaf-sound-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  gap: 8px;
+}
+
+.fastaf-sound-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: #737373;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.fastaf-sound-toggle input {
+  accent-color: #3b82f6;
+  cursor: pointer;
+}
+
+#fastaf-switch-select {
+  flex: 1;
+  background: #141414;
+  color: #a3a3a3;
+  border: 1px solid #333;
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 10px;
+  font-family: inherit;
+  cursor: pointer;
+  outline: none;
+}
+
+#fastaf-switch-select:focus {
+  border-color: #3b82f6;
+}

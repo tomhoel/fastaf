@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "FastAF",
+  "version": "3.0.0",
+  "description": "Typing bot for 10fastfingers.com with precise WPM targeting and OCR",
+  "permissions": [
+    "offscreen"
+  ],
+  "host_permissions": [
+    "https://api.ocr.space/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://10fastfingers.com/*",
+        "*://www.10fastfingers.com/*"
+      ],
+      "js": ["content.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}

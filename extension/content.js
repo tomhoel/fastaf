@@ -1,0 +1,1034 @@
+// FastAF — Chrome extension content script for 10fastfingers.com
+// Handles both normal typing tests and image-based anti-cheat tests via OCR.
+
+(function () {
+  "use strict";
+
+  // ── State ────────────────────────────────────────────────────────
+  let running = false;
+  let stopRequested = false;
+  let targetWpm = 100;
+  let soundEnabled = true;
+  let stats = { words: 0, startTime: 0 };
+  let ocrReady = true; // No pre-loading needed with API approach
+
+  const $ = (s) => document.querySelector(s);
+  const $$ = (s) => document.querySelectorAll(s);
+
+  const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype, "value"
+  ).set;
+  const nativeTextareaValueSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLTextAreaElement.prototype, "value"
+  ).set;
+
+  function setNativeValue(el, val) {
+    if (el.tagName === "TEXTAREA") {
+      nativeTextareaValueSetter.call(el, val);
+    } else {
+      nativeInputValueSetter.call(el, val);
+    }
+  }
+
+  // ── Keyboard layout (Norwegian QWERTY) ───────────────────────────
+  const KB_ROWS = [
+    ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "å"],
+    ["a", "s", "d", "f", "g", "h", "j", "k", "l", "ø", "æ"],
+    ["z", "x", "c", "v", "b", "n", "m"],
+  ];
+  const keyElements = {};
+
+  // ── High-resolution sleep ────────────────────────────────────────
+  function sleepHR(ms) {
+    if (ms <= 0) return Promise.resolve();
+    if (ms >= 4) return new Promise((r) => setTimeout(r, ms));
+    return new Promise((resolve) => {
+      const target = performance.now() + ms;
+      const ch = new MessageChannel();
+      const tick = () => {
+        if (performance.now() >= target) { ch.port1.close(); ch.port2.close(); resolve(); }
+        else ch.port2.postMessage(0);
+      };
+      ch.port1.onmessage = tick;
+      ch.port2.postMessage(0);
+    });
+  }
+
+  function yieldMicro() {
+    return new Promise((r) => {
+      const ch = new MessageChannel();
+      ch.port1.onmessage = () => { ch.port1.close(); ch.port2.close(); r(); };
+      ch.port2.postMessage(0);
+    });
+  }
+
+  // ── OCR Engine (Canvas-based, no external library) ───────────────
+  // Uses the HTML Canvas to read pixel data from the anti-cheat image
+  // and decode the words. 10fastfingers renders words as a simple
+  // single-line image with clear dark text on light background.
+
+  function ocrLog(msg) {
+    console.log(`[FastAF OCR] ${msg}`);
+    const el = $("#fastaf-ocr-status");
+    if (el) el.textContent = msg;
+  }
+
+  function findWordImage() {
+    // Strategy 0: exact match — #word-img img
+    const exact = $("#word-img img");
+    if (exact) { ocrLog(`Found image: #word-img img src=${exact.src.substring(0, 80)}`); return exact; }
+
+    // Strategy 1: image with "anticheat" or "word_picture" or "generate_word" in src
+    const bySrc = $("img[src*='generate_word_picture'], img[src*='anticheat'], img[src*='word_picture'], img[src*='generate_word']");
+    if (bySrc) { ocrLog(`Found image by src: ${bySrc.src.substring(0, 80)}`); return bySrc; }
+
+    // Strategy 2: known selectors
+    for (const sel of ["#word-img img", "#wordimage", "#word-image", "#anticheat-img", ".word-image", ".anticheat img"]) {
+      const el = $(sel);
+      if (el) { ocrLog(`Found image by selector: ${sel}`); return el; }
+    }
+
+    // Strategy 3: any wide image (word images are wide text lines)
+    const allImgs = $$("img");
+    let best = null, bestW = 0;
+    for (const img of allImgs) {
+      const w = img.naturalWidth || img.width || img.clientWidth;
+      const h = img.naturalHeight || img.height || img.clientHeight;
+      if (w > 150 && h > 10 && h < 400 && w > bestW) {
+        bestW = w; best = img;
+      }
+    }
+    if (best) {
+      ocrLog(`Found image by size: ${best.naturalWidth || best.clientWidth}x${best.naturalHeight || best.clientHeight} src=${best.src.substring(0, 80)}`);
+      return best;
+    }
+
+    // Strategy 4: background-image CSS
+    for (const el of $$("div, span, td, p")) {
+      const bg = getComputedStyle(el).backgroundImage;
+      if (bg && bg !== "none" && (bg.includes("anticheat") || bg.includes("word_picture") || bg.includes("generate_word"))) {
+        const url = bg.match(/url\(["']?(.+?)["']?\)/)?.[1];
+        if (url) {
+          ocrLog(`Found as background-image: ${url.substring(0, 80)}`);
+          const img = new Image(); img.src = url; return img;
+        }
+      }
+    }
+
+    // Debug: log all images
+    ocrLog(`No word image found. ${allImgs.length} images on page:`);
+    allImgs.forEach((img, i) => {
+      console.log(`[FastAF] img[${i}]: ${img.naturalWidth}x${img.naturalHeight} src=${img.src.substring(0, 120)}`);
+    });
+    return null;
+  }
+
+  async function ocrExtractWords() {
+    // Go straight to OCR — page DOM extraction was picking up CSS/HTML garbage
+    const img = findWordImage();
+    if (!img) return null;
+    return await ocrFromImage(img);
+  }
+
+  function extractWordsFromPage() {
+    // The page must validate typed words — the answer is stored somewhere.
+    // Check every possible hiding spot.
+
+    // 1. Hidden input fields
+    for (const input of $$("input[type='hidden'], input[name*='word'], input[id*='word']")) {
+      const val = input.value;
+      if (val && val.length > 10) {
+        ocrLog(`Found words in hidden input: ${input.name || input.id}`);
+        console.log("[FastAF] Hidden input value:", val);
+        return val.split(/[\s,|;]+/).filter(w => w.length > 0);
+      }
+    }
+
+    // 2. Data attributes on key elements
+    for (const sel of ["#word-img", "#typingtest", "#speedtest", ".anticheat", "[data-words]", "[data-word]"]) {
+      const el = $(sel);
+      if (!el) continue;
+      for (const attr of el.attributes) {
+        if (attr.value.length > 20 && /[a-zæøå]{2,}/i.test(attr.value)) {
+          ocrLog(`Found words in data attribute: ${attr.name}`);
+          console.log("[FastAF] Attribute value:", attr.value);
+          return attr.value.split(/[\s,|;]+/).filter(w => w.length > 0);
+        }
+      }
+    }
+
+    // 3. Script tags containing word arrays or strings
+    for (const script of $$("script:not([src])")) {
+      const txt = script.textContent;
+      // Look for patterns like: words = "..." or words = [...]  or var w = "..."
+      const patterns = [
+        /words?\s*[:=]\s*"([^"]{20,})"/i,
+        /words?\s*[:=]\s*'([^']{20,})'/i,
+        /words?\s*[:=]\s*\[([^\]]{20,})\]/i,
+        /word_string\s*[:=]\s*"([^"]{20,})"/i,
+        /word_string\s*[:=]\s*'([^']{20,})'/i,
+        /anticheat.*?["']([a-zæøåA-ZÆØÅ\s]{20,})["']/i,
+      ];
+      for (const pat of patterns) {
+        const m = txt.match(pat);
+        if (m) {
+          ocrLog(`Found words in inline script`);
+          console.log("[FastAF] Script match:", m[1].substring(0, 100));
+          const words = m[1].replace(/["',]/g, " ").split(/\s+/).filter(w => w.length > 0);
+          if (words.length >= 3) return words;
+        }
+      }
+    }
+
+    // 4. Global JS variables
+    const globalNames = [
+      "words", "wordList", "word_list", "wordString", "word_string",
+      "anticheatWords", "anticheat_words", "correctWords", "correct_words",
+      "testWords", "test_words", "expectedWords", "w"
+    ];
+    for (const name of globalNames) {
+      try {
+        const val = window[name];
+        if (typeof val === "string" && val.length > 10) {
+          ocrLog(`Found words in window.${name}`);
+          return val.split(/\s+/).filter(w => w.length > 0);
+        }
+        if (Array.isArray(val) && val.length > 3) {
+          ocrLog(`Found words array in window.${name}`);
+          return val.map(String);
+        }
+      } catch (e) {}
+    }
+
+    // 5. Check for words in any visible text containers near the image
+    for (const sel of ["#word-img + *", "#word-img ~ *", ".word-container", "#words", "#wordlist"]) {
+      const el = $(sel);
+      if (el && el.textContent.trim().length > 15 && el.tagName !== "TEXTAREA") {
+        const words = el.textContent.trim().split(/\s+/).filter(w => /^[a-zæøåA-ZÆØÅ\-]+$/.test(w));
+        if (words.length >= 3) {
+          ocrLog(`Found words in text element: ${sel}`);
+          return words;
+        }
+      }
+    }
+
+    // 6. Dump page state for debugging
+    console.log("[FastAF] Page scan — no word data found. Dumping debug info:");
+    console.log("[FastAF] All hidden inputs:", [...$$("input[type='hidden']")].map(i => ({ name: i.name, id: i.id, val: i.value.substring(0, 50) })));
+    console.log("[FastAF] All script snippets with 'word':", [...$$("script:not([src])")].map(s => s.textContent).filter(t => /word/i.test(t)).map(t => t.substring(0, 200)));
+    console.log("[FastAF] Window keys with 'word':", Object.keys(window).filter(k => /word/i.test(k)));
+
+    return null;
+  }
+
+  async function ocrFromImage(img) {
+    // IMPORTANT: Do NOT fetch the URL again — the server generates a new random
+    // image each time. We must capture the exact image already loaded in the DOM.
+
+    if (!img.complete) {
+      ocrLog("Waiting for image to load...");
+      await new Promise((r) => { img.onload = r; img.onerror = r; setTimeout(r, 5000); });
+    }
+
+    const w = img.naturalWidth || img.width || img.clientWidth;
+    const h = img.naturalHeight || img.height || img.clientHeight;
+    ocrLog(`DOM image: ${w}x${h}`);
+
+    if (w < 10 || h < 5) {
+      ocrLog("Image too small — may not have loaded");
+      return null;
+    }
+
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    const scale = w < 400 ? 3 : w < 800 ? 2 : 1;
+    canvas.width = w * scale;
+    canvas.height = h * scale;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+    // Check if canvas actually has pixel data (not tainted/blank)
+    try {
+      const testData = ctx.getImageData(0, 0, 10, 10).data;
+      const allWhite = testData.every((v, i) => i % 4 === 3 ? v === 255 : v === 255);
+      const allZero = testData.every((v) => v === 0);
+      if (allWhite) ocrLog("WARNING: Canvas pixels are all white — image may not have rendered");
+      if (allZero) ocrLog("WARNING: Canvas pixels are all zero — canvas is tainted or empty");
+      ocrLog(`Sample pixel RGBA: ${testData[0]},${testData[1]},${testData[2]},${testData[3]}`);
+    } catch (taintErr) {
+      ocrLog(`Canvas is TAINTED (CORS): ${taintErr.message}`);
+      ocrLog("Trying alternative capture via fetch...");
+      // Canvas is tainted — can't read pixels or toDataURL
+      // Fall back: fetch the image src with cookies, create a clean canvas
+      try {
+        const resp = await fetch(img.src, { credentials: "include" });
+        const blob = await resp.blob();
+        const bitmap = await createImageBitmap(blob);
+        // Note: this fetches a NEW image from the server, which may differ
+        // from the displayed one. But it's our only option if canvas is tainted.
+        const c2 = document.createElement("canvas");
+        const ctx2 = c2.getContext("2d");
+        c2.width = bitmap.width * 2;
+        c2.height = bitmap.height * 2;
+        ctx2.drawImage(bitmap, 0, 0, c2.width, c2.height);
+        ocrLog(`Fallback canvas: ${c2.width}x${c2.height} from fetch (${blob.size} bytes)`);
+        // Replace canvas/ctx for the rest of the function
+        canvas.width = c2.width;
+        canvas.height = c2.height;
+        ctx.drawImage(c2, 0, 0);
+      } catch (fetchErr) {
+        ocrLog(`Fallback fetch also failed: ${fetchErr.message}`);
+        return null;
+      }
+    }
+
+    // Debug: show captured image in the overlay
+    let rawBase64;
+    try {
+      rawBase64 = canvas.toDataURL("image/png");
+    } catch (e) {
+      ocrLog(`toDataURL failed: ${e.message} — canvas is tainted`);
+      return null;
+    }
+
+    let preview = $("#fastaf-preview");
+    if (!preview) {
+      preview = document.createElement("img");
+      preview.id = "fastaf-preview";
+      preview.style.cssText = "width:100%;border-radius:4px;margin-top:6px;border:1px solid #333;";
+      const ocrStatus = $("#fastaf-ocr-status");
+      if (ocrStatus) ocrStatus.after(preview);
+    }
+    preview.src = rawBase64;
+
+    ocrLog(`Image captured: ${Math.round(rawBase64.length / 1024)}KB`);
+
+    // ── Attempt 1: Bundled Tesseract via offscreen document ──
+    ocrLog("Trying Tesseract (bundled)...");
+    try {
+      const response = await chrome.runtime.sendMessage({
+        type: "ocr-request",
+        imageData: rawBase64,
+      });
+      console.log("[FastAF] Tesseract response:", response);
+
+      if (response && response.success && response.text && response.text.trim().length > 2) {
+        ocrLog(`Tesseract: "${response.text.trim().substring(0, 60)}"`);
+        const words = parseOcrText(response.text);
+        if (words && words.length > 0) return words;
+      }
+      if (response && response.error) {
+        console.log("[FastAF] Tesseract error:", response.error);
+      }
+    } catch (e) {
+      console.log("[FastAF] Tesseract unavailable:", e.message);
+    }
+
+    // ── Attempt 2: OCR.space API (free, online) ──
+    ocrLog("Trying OCR.space API...");
+
+    // Send as JPEG for smaller size
+    const jpegBase64 = canvas.toDataURL("image/jpeg", 0.9);
+
+    for (const engine of ["2", "1"]) {
+      for (const lang of ["nor", "eng"]) {
+        try {
+          const formData = new FormData();
+          formData.append("base64Image", jpegBase64);
+          formData.append("language", lang);
+          formData.append("OCREngine", engine);
+          formData.append("scale", "true");
+          formData.append("isTable", "false");
+          formData.append("isOverlayRequired", "false");
+
+          ocrLog(`OCR.space engine=${engine} lang=${lang}...`);
+
+          const resp = await fetch("https://api.ocr.space/parse/image", {
+            method: "POST",
+            headers: { apikey: "helloworld" },
+            body: formData,
+          });
+
+          const json = await resp.json();
+          console.log(`[FastAF] OCR.space e${engine}/${lang}:`, json);
+
+          if (json.ParsedResults && json.ParsedResults.length > 0) {
+            const text = json.ParsedResults[0].ParsedText;
+            if (text && text.trim().length > 2) {
+              ocrLog(`OCR.space success: "${text.trim().substring(0, 60)}"`);
+              const words = parseOcrText(text);
+              if (words && words.length > 0) return words;
+            }
+            const exitCode = json.ParsedResults[0].FileParseExitCode;
+            if (exitCode !== 1) {
+              console.log(`[FastAF] OCR.space exit code: ${exitCode}`);
+            }
+          }
+          if (json.ErrorMessage) {
+            ocrLog(`OCR.space error: ${json.ErrorMessage[0] || json.ErrorMessage}`);
+          }
+          if (json.IsErroredOnProcessing) {
+            console.log("[FastAF] OCR.space processing error:", json.ErrorDetails);
+          }
+        } catch (e) {
+          console.log(`[FastAF] OCR.space fetch failed:`, e.message);
+        }
+      }
+    }
+
+    // ── Attempt 3: Tesseract with high-contrast B&W ──
+    ocrLog("Trying Tesseract with B&W preprocessing...");
+    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const px = imageData.data;
+    for (let i = 0; i < px.length; i += 4) {
+      const gray = px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
+      const bw = gray < 140 ? 0 : 255;
+      px[i] = px[i + 1] = px[i + 2] = bw;
+    }
+    ctx.putImageData(imageData, 0, 0);
+
+    try {
+      const bwResponse = await chrome.runtime.sendMessage({
+        type: "ocr-request",
+        imageData: canvas.toDataURL("image/png"),
+      });
+      console.log("[FastAF] Tesseract B&W response:", bwResponse);
+
+      if (bwResponse && bwResponse.success && bwResponse.text && bwResponse.text.trim().length > 2) {
+        ocrLog(`Tesseract B&W: "${bwResponse.text.trim().substring(0, 60)}"`);
+        const words = parseOcrText(bwResponse.text);
+        if (words && words.length > 0) return words;
+      }
+    } catch (e) {
+      console.log("[FastAF] Tesseract B&W failed:", e.message);
+    }
+
+    ocrLog("All OCR failed — paste words in the box above");
+    return null;
+  }
+
+  function parseOcrText(text) {
+    if (!text) return null;
+    ocrLog(`OCR raw: "${text.substring(0, 100)}"`);
+
+    const words = text
+      .replace(/\r\n/g, " ")
+      .replace(/\n/g, " ")
+      .replace(/[|]/g, "l")
+      .replace(/[{}[\]()]/g, "")
+      .split(/\s+/)
+      .map((w) => w.replace(/[^a-zA-ZæøåÆØÅ\-]/g, "").toLowerCase())
+      .filter((w) => w.length > 0);
+
+    ocrLog(`Extracted ${words.length} words: ${words.slice(0, 8).join(" ")}...`);
+    return words;
+  }
+
+  // ── Detect anti-cheat mode ───────────────────────────────────────
+  function isAntiCheatPage() {
+    const url = window.location.href.toLowerCase();
+    if (url.includes("anticheat")) return true;
+    // Check for image-based word display (no text spans in #row1)
+    const spans = $$("#row1 span");
+    const hasImg = !!($(".anticheat-word-image") ||
+                      $("img[src*='anticheat']") ||
+                      $(".speedtest-container img") ||
+                      $(".anticheat"));
+    return hasImg && spans.length === 0;
+  }
+
+  // ── Mechanical keyboard sound (Web Audio API) ────────────────────
+  let audioCtx = null;
+
+  function initAudio() {
+    if (audioCtx) return;
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+
+  const SOUND_PROFILES = {
+    cherry: { label: "Cherry MX Blue", clickFreq: [600, 900], clickVol: 0.25, clickDur: 0.05, clickQ: 8, noiseVol: 0.15, noiseCut: 2500, thudFreq: 150, thudVol: 0.2, thudDur: 0.04 },
+    buckling: { label: "Buckling Spring", clickFreq: [400, 600], clickVol: 0.35, clickDur: 0.07, clickQ: 4, noiseVol: 0.25, noiseCut: 1800, thudFreq: 100, thudVol: 0.3, thudDur: 0.06 },
+    topre: { label: "Topre 45g", clickFreq: [800, 1200], clickVol: 0.12, clickDur: 0.03, clickQ: 12, noiseVol: 0.06, noiseCut: 3000, thudFreq: 200, thudVol: 0.08, thudDur: 0.025 },
+    box: { label: "Kailh Box Navy", clickFreq: [500, 800], clickVol: 0.4, clickDur: 0.06, clickQ: 6, noiseVol: 0.3, noiseCut: 2000, thudFreq: 120, thudVol: 0.35, thudDur: 0.05 },
+  };
+
+  let currentProfile = "cherry";
+
+  function playKeySound(isSpace) {
+    if (!soundEnabled || !audioCtx) return;
+    const p = SOUND_PROFILES[currentProfile];
+    const now = audioCtx.currentTime;
+    const sp = isSpace ? 1.4 : 1.0;
+
+    const clickFreq = p.clickFreq[0] + Math.random() * (p.clickFreq[1] - p.clickFreq[0]);
+    const clickDur = p.clickDur * sp;
+    const osc = audioCtx.createOscillator();
+    const oscGain = audioCtx.createGain();
+    const oscFilter = audioCtx.createBiquadFilter();
+    osc.type = "square";
+    osc.frequency.setValueAtTime(clickFreq, now);
+    osc.frequency.exponentialRampToValueAtTime(clickFreq * 0.2, now + clickDur);
+    oscFilter.type = "bandpass";
+    oscFilter.frequency.setValueAtTime(clickFreq * 1.5, now);
+    oscFilter.Q.setValueAtTime(p.clickQ, now);
+    oscGain.gain.setValueAtTime(p.clickVol * sp, now);
+    oscGain.gain.exponentialRampToValueAtTime(0.001, now + clickDur);
+    osc.connect(oscFilter); oscFilter.connect(oscGain); oscGain.connect(audioCtx.destination);
+    osc.start(now); osc.stop(now + clickDur + 0.01);
+
+    const noiseDur = 0.035 * sp;
+    const noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * noiseDur, audioCtx.sampleRate);
+    const nd = noiseBuf.getChannelData(0);
+    for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = noiseBuf;
+    const noiseFilter = audioCtx.createBiquadFilter();
+    noiseFilter.type = "bandpass";
+    noiseFilter.frequency.setValueAtTime(p.noiseCut, now);
+    noiseFilter.Q.setValueAtTime(2, now);
+    const noiseGain = audioCtx.createGain();
+    noiseGain.gain.setValueAtTime(p.noiseVol * sp, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + noiseDur);
+    noise.connect(noiseFilter); noiseFilter.connect(noiseGain); noiseGain.connect(audioCtx.destination);
+    noise.start(now);
+
+    const thudDur = p.thudDur * sp;
+    const thud = audioCtx.createOscillator();
+    const thudGain = audioCtx.createGain();
+    const thudFilter = audioCtx.createBiquadFilter();
+    thud.type = "sine";
+    thud.frequency.setValueAtTime(p.thudFreq * (isSpace ? 0.7 : 1), now);
+    thud.frequency.exponentialRampToValueAtTime(40, now + thudDur);
+    thudFilter.type = "lowpass";
+    thudFilter.frequency.setValueAtTime(400, now);
+    thudGain.gain.setValueAtTime(p.thudVol * sp, now);
+    thudGain.gain.exponentialRampToValueAtTime(0.001, now + thudDur);
+    thud.connect(thudFilter); thudFilter.connect(thudGain); thudGain.connect(audioCtx.destination);
+    thud.start(now); thud.stop(now + thudDur + 0.01);
+  }
+
+  // ── Keyboard highlight ───────────────────────────────────────────
+  function highlightKey(char) {
+    const el = keyElements[char.toLowerCase()];
+    if (!el) return;
+    el.classList.add("active");
+    setTimeout(() => el.classList.remove("active"), 80);
+  }
+
+  function highlightWord(word) {
+    const seen = new Set();
+    for (const ch of word.toLowerCase()) {
+      if (!seen.has(ch)) { seen.add(ch); highlightKey(ch); }
+    }
+    highlightKey(" ");
+  }
+
+  // ── Overlay UI ───────────────────────────────────────────────────
+  function buildKeyboardHTML() {
+    let html = '<div id="fastaf-keyboard">';
+    for (const row of KB_ROWS) {
+      html += '<div class="fastaf-kb-row">';
+      for (const key of row) html += `<div class="fastaf-key" data-key="${key}">${key}</div>`;
+      html += "</div>";
+    }
+    html += '<div class="fastaf-kb-row"><div class="fastaf-key space" data-key=" ">SPACE</div></div>';
+    html += "</div>";
+    return html;
+  }
+
+  function injectOverlay() {
+    if ($("#fastaf-overlay")) return;
+
+    const antiCheat = isAntiCheatPage();
+
+    const div = document.createElement("div");
+    div.id = "fastaf-overlay";
+    div.innerHTML = `
+      <div id="fastaf-header">
+        <span id="fastaf-title">FASTAF</span>
+        <span id="fastaf-mode-badge">${antiCheat ? "ANTI-CHEAT" : "NORMAL"}</span>
+        <span id="fastaf-status"></span>
+      </div>
+      <div id="fastaf-wpm-row">
+        <label id="fastaf-wpm-label">WPM</label>
+        <input id="fastaf-wpm-slider" type="range" min="20" max="2500" value="100">
+        <span id="fastaf-wpm-value">100</span>
+      </div>
+      <div id="fastaf-mode-hint"></div>
+      <button id="fastaf-btn">START</button>
+      ${antiCheat ? `<div id="fastaf-ocr-status">Anti-cheat mode</div>
+      <textarea id="fastaf-manual-words" placeholder="If OCR fails: read the words from the image above, paste them here, then click START" rows="2"></textarea>` : ''}
+      <div id="fastaf-stats">
+        <div class="fastaf-stat">
+          <div class="fastaf-stat-value" id="fastaf-actual-wpm">0</div>
+          <div class="fastaf-stat-label">Actual WPM</div>
+        </div>
+        <div class="fastaf-stat">
+          <div class="fastaf-stat-value" id="fastaf-words">0</div>
+          <div class="fastaf-stat-label">Words</div>
+        </div>
+        <div class="fastaf-stat">
+          <div class="fastaf-stat-value" id="fastaf-time">&mdash;</div>
+          <div class="fastaf-stat-label">Time Left</div>
+        </div>
+        <div class="fastaf-stat">
+          <div class="fastaf-stat-value" id="fastaf-accuracy">&mdash;</div>
+          <div class="fastaf-stat-label">Target</div>
+        </div>
+      </div>
+      ${buildKeyboardHTML()}
+      <div class="fastaf-sound-row">
+        <label class="fastaf-sound-toggle">
+          <input type="checkbox" id="fastaf-sound-cb" checked>
+          Sound
+        </label>
+        <select id="fastaf-switch-select">
+          <option value="cherry">Cherry MX Blue</option>
+          <option value="buckling">Buckling Spring</option>
+          <option value="topre">Topre 45g</option>
+          <option value="box">Kailh Box Navy</option>
+        </select>
+      </div>
+    `;
+    document.body.appendChild(div);
+
+    div.querySelectorAll(".fastaf-key").forEach((el) => {
+      keyElements[el.dataset.key] = el;
+    });
+
+    const slider = $("#fastaf-wpm-slider");
+    const valSpan = $("#fastaf-wpm-value");
+    const modeHint = $("#fastaf-mode-hint");
+
+    function updateSliderUI() {
+      targetWpm = parseInt(slider.value, 10);
+      valSpan.textContent = targetWpm;
+      const accEl = $("#fastaf-accuracy");
+      if (accEl) accEl.textContent = targetWpm;
+      if (targetWpm <= 500) modeHint.textContent = "";
+      else if (targetWpm <= 1200) { modeHint.textContent = "BURST MODE"; modeHint.style.color = "#f59e0b"; }
+      else { modeHint.textContent = "LUDICROUS MODE"; modeHint.style.color = "#ef4444"; }
+    }
+    slider.addEventListener("input", updateSliderUI);
+
+    $("#fastaf-sound-cb").addEventListener("change", (e) => { soundEnabled = e.target.checked; });
+    $("#fastaf-switch-select").addEventListener("change", (e) => { currentProfile = e.target.value; });
+    $("#fastaf-btn").addEventListener("click", toggle);
+    makeDraggable(div);
+    updateUI();
+
+    // Pre-load Tesseract on anti-cheat pages
+    if (antiCheat) {
+      preloadOCR();
+    }
+  }
+
+  async function preloadOCR() {
+    // Scan for the word image immediately
+    const img = findWordImage();
+    if (img) {
+      ocrLog(`Found word image — ready`);
+      const el = $("#fastaf-ocr-status");
+      if (el) el.style.color = "#22c55e";
+    } else {
+      ocrLog("Scanning for word image... click START to retry");
+    }
+  }
+
+  function makeDraggable(el) {
+    let dx = 0, dy = 0, startX = 0, startY = 0, dragging = false;
+    el.addEventListener("mousedown", (e) => {
+      if (["INPUT", "BUTTON", "LABEL", "SELECT"].includes(e.target.tagName)) return;
+      dragging = true;
+      startX = e.clientX; startY = e.clientY;
+      const rect = el.getBoundingClientRect();
+      dx = rect.left; dy = rect.top;
+    });
+    document.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      el.style.right = "auto";
+      el.style.left = (dx + e.clientX - startX) + "px";
+      el.style.top = (dy + e.clientY - startY) + "px";
+    });
+    document.addEventListener("mouseup", () => { dragging = false; });
+  }
+
+  function updateUI() {
+    const statusDot = $("#fastaf-status");
+    const btn = $("#fastaf-btn");
+    if (!statusDot || !btn) return;
+    if (running) {
+      statusDot.className = "running";
+      btn.textContent = "STOP"; btn.className = "stop";
+    } else {
+      statusDot.className = "";
+      btn.textContent = "START"; btn.className = "";
+    }
+  }
+
+  function updateStats() {
+    const elapsed = (Date.now() - stats.startTime) / 60000;
+    const actualWpm = elapsed > 0.005 ? Math.round(stats.words / elapsed) : 0;
+    const el = (id) => document.getElementById(id);
+    const wpmEl = el("fastaf-actual-wpm"); if (wpmEl) wpmEl.textContent = actualWpm;
+    const wordsEl = el("fastaf-words"); if (wordsEl) wordsEl.textContent = stats.words;
+    const accEl = el("fastaf-accuracy"); if (accEl) accEl.textContent = targetWpm;
+    const timer = $("#timer");
+    const timeEl = el("fastaf-time"); if (timeEl) timeEl.textContent = timer ? timer.textContent : "\u2014";
+  }
+
+  // ── Typing engine ────────────────────────────────────────────────
+
+  function getCurrentWord() {
+    const h = $("#row1 span.highlight");
+    return h ? h.textContent : null;
+  }
+
+  function getTimeLeft() {
+    const t = $("#timer");
+    return t ? t.textContent : "\u2014";
+  }
+
+  // Full keyboard event simulation for anti-cheat evasion
+  function simulateCharRealistic(inputEl, char) {
+    const keyCode = char.charCodeAt(0);
+    // keydown
+    inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+      key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, bubbles: true, cancelable: true
+    }));
+    // keypress
+    inputEl.dispatchEvent(new KeyboardEvent("keypress", {
+      key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, charCode: keyCode, bubbles: true, cancelable: true
+    }));
+    // Set value + input event
+    setNativeValue(inputEl, inputEl.value + char);
+    inputEl.dispatchEvent(new InputEvent("input", { data: char, inputType: "insertText", bubbles: true }));
+    // keyup
+    inputEl.dispatchEvent(new KeyboardEvent("keyup", {
+      key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, bubbles: true
+    }));
+
+    highlightKey(char);
+    playKeySound(false);
+  }
+
+  function simulateSpaceRealistic(inputEl) {
+    inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true, cancelable: true
+    }));
+    inputEl.dispatchEvent(new KeyboardEvent("keypress", {
+      key: " ", code: "Space", keyCode: 32, which: 32, charCode: 32, bubbles: true, cancelable: true
+    }));
+    setNativeValue(inputEl, "");
+    inputEl.dispatchEvent(new InputEvent("input", { data: " ", inputType: "insertText", bubbles: true }));
+    inputEl.dispatchEvent(new KeyboardEvent("keyup", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true
+    }));
+    highlightKey(" ");
+    playKeySound(true);
+  }
+
+  // Simple fast mode (no full event sequence)
+  function simulateCharFast(inputEl, char) {
+    setNativeValue(inputEl, inputEl.value + char);
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    highlightKey(char);
+    playKeySound(false);
+  }
+
+  function simulateSpaceFast(inputEl) {
+    inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true
+    }));
+    inputEl.dispatchEvent(new KeyboardEvent("keyup", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true
+    }));
+    setNativeValue(inputEl, "");
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    highlightKey(" ");
+    playKeySound(true);
+  }
+
+  function burstWord(inputEl, word) {
+    setNativeValue(inputEl, word);
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    highlightWord(word);
+    playKeySound(false);
+    inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true
+    }));
+    inputEl.dispatchEvent(new KeyboardEvent("keyup", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true
+    }));
+    setNativeValue(inputEl, "");
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    playKeySound(true);
+    stats.words++;
+  }
+
+  function humanDelay(baseMs) {
+    const variance = baseMs < 5 ? 0.02 : baseMs < 15 ? 0.08 : 0.15;
+    const u1 = Math.random(), u2 = Math.random();
+    const gauss = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+    let delay = baseMs + gauss * baseMs * variance;
+    if (Math.random() < 0.08) delay *= 0.7;
+    if (Math.random() < 0.03) delay *= 1.3;
+    return Math.max(0.5, Math.min(delay, baseMs * 1.8));
+  }
+
+  async function typeWordCharByChar(inputEl, word, deadlineMs, realistic) {
+    const t0 = performance.now();
+    const typeChar = realistic ? simulateCharRealistic : simulateCharFast;
+    const typeSpace = realistic ? simulateSpaceRealistic : simulateSpaceFast;
+
+    for (let i = 0; i < word.length; i++) {
+      if (stopRequested) return;
+      const remaining = deadlineMs - (performance.now() - t0);
+      const charsLeft = word.length - i + 1;
+      const adjustedBase = Math.max(0.5, remaining / charsLeft);
+      await sleepHR(humanDelay(adjustedBase));
+      typeChar(inputEl, word[i]);
+    }
+
+    if (stopRequested) return;
+    const remaining = deadlineMs - (performance.now() - t0);
+    if (remaining > 1) await sleepHR(Math.max(0.5, remaining * 0.3));
+    typeSpace(inputEl);
+    stats.words++;
+  }
+
+  // ── Anti-cheat bot loop (OCR mode) ──────────────────────────────
+
+  async function runAntiCheatBot() {
+    running = true;
+    stopRequested = false;
+    stats = { words: 0, startTime: Date.now() };
+    updateUI();
+    initAudio();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+
+    const statusEl = $("#fastaf-ocr-status");
+
+    // Find input field — anti-cheat pages may use different selectors
+    let inputEl = $("#word-input") ||
+                  $("textarea#word-input") ||
+                  $("#inputfield") ||
+                  $("input[type='text']") ||
+                  $("input.form-control") ||
+                  $("input[name='inputfield']") ||
+                  $("input[id*='input']") ||
+                  $("input[id*='type']") ||
+                  $("input[id*='word']");
+    if (!inputEl) {
+      // Last resort: find any visible text input on the page
+      const allInputs = $$("input");
+      for (const inp of allInputs) {
+        const type = (inp.type || "text").toLowerCase();
+        if ((type === "text" || type === "") && inp.offsetParent !== null) {
+          inputEl = inp;
+          break;
+        }
+      }
+    }
+    if (!inputEl) {
+      // Also check for textarea
+      inputEl = $("textarea");
+    }
+    if (!inputEl) {
+      ocrLog("No input field found on page");
+      console.log("[FastAF] All inputs:", $$("input, textarea"));
+      running = false; updateUI(); return;
+    }
+    ocrLog(`Using input: <${inputEl.tagName}> id="${inputEl.id}" class="${inputEl.className}"`);
+
+    inputEl.focus();
+    inputEl.click();
+
+    // Check for manually entered words first
+    const manualEl = $("#fastaf-manual-words");
+    let words = null;
+
+    if (manualEl && manualEl.value.trim().length > 3) {
+      words = manualEl.value.trim().split(/\s+/).filter(w => w.length > 0);
+      ocrLog(`Using ${words.length} manually entered words`);
+      if (statusEl) { statusEl.style.color = "#22c55e"; }
+    } else {
+      // Try automatic extraction
+      if (statusEl) { statusEl.textContent = "Scanning for words..."; statusEl.style.color = "#3b82f6"; }
+      words = await ocrExtractWords();
+    }
+
+    if (!words || words.length === 0) {
+      if (statusEl) { statusEl.textContent = "No words found — paste them in the box above, then click START"; statusEl.style.color = "#f59e0b"; }
+      running = false; updateUI(); return;
+    }
+
+    if (statusEl) { statusEl.textContent = `Ready: ${words.length} words`; statusEl.style.color = "#22c55e"; }
+
+    // Anti-cheat mode: type ALL words into the textarea, then submit with TAB + ENTER
+    const fullText = words.join(" ");
+    ocrLog(`Typing ${words.length} words into textarea...`);
+
+    const statsTimer = setInterval(updateStats, 300);
+    stats.startTime = Date.now();
+
+    // Type the full text character by character at target WPM
+    const totalChars = fullText.length;
+    const totalTimeMs = (words.length / targetWpm) * 60000;
+    const baseCharDelay = totalTimeMs / totalChars;
+
+    for (let i = 0; i < fullText.length; i++) {
+      if (stopRequested) break;
+
+      const char = fullText[i];
+      const delay = humanDelay(baseCharDelay);
+      await sleepHR(delay);
+
+      // Type with realistic events
+      simulateCharRealistic(inputEl, char);
+
+      // Track words (count spaces)
+      if (char === " ") stats.words++;
+    }
+    stats.words++; // last word has no trailing space
+
+    if (!stopRequested) {
+      ocrLog("Done typing — submitting with TAB + ENTER...");
+      await sleepHR(200);
+
+      // TAB to move focus to submit button
+      inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Tab", code: "Tab", keyCode: 9, which: 9, bubbles: true
+      }));
+      inputEl.dispatchEvent(new KeyboardEvent("keyup", {
+        key: "Tab", code: "Tab", keyCode: 9, which: 9, bubbles: true
+      }));
+
+      await sleepHR(100);
+
+      // Try clicking a submit button if one exists
+      const submitBtn = $("button[type='submit'], input[type='submit'], .btn-submit, #submit-btn, button.btn-primary, .start-btn");
+      if (submitBtn) {
+        submitBtn.click();
+        ocrLog("Clicked submit button");
+      } else {
+        // ENTER to submit the form
+        const activeEl = document.activeElement || inputEl;
+        activeEl.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true
+        }));
+        activeEl.dispatchEvent(new KeyboardEvent("keyup", {
+          key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true
+        }));
+        ocrLog("Pressed ENTER to submit");
+      }
+    }
+
+    clearInterval(statsTimer);
+    updateStats();
+    running = false;
+    stopRequested = false;
+    updateUI();
+  }
+
+  // ── Normal bot loop ──────────────────────────────────────────────
+
+  async function runNormalBot() {
+    running = true;
+    stopRequested = false;
+    stats = { words: 0, startTime: Date.now() };
+    updateUI();
+    initAudio();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+
+    const inputEl = $("#inputfield");
+    if (!inputEl) {
+      console.error("FastAF: #inputfield not found");
+      running = false; updateUI(); return;
+    }
+
+    inputEl.focus();
+    inputEl.click();
+
+    const msPerWord = 60000 / targetWpm;
+    const mode = targetWpm <= 500 ? "human" : targetWpm <= 1200 ? "burst" : "ludicrous";
+    const statsTimer = setInterval(updateStats, 200);
+
+    while (!stopRequested) {
+      const word = getCurrentWord();
+      if (!word) {
+        await yieldMicro();
+        if (!getCurrentWord()) break;
+        continue;
+      }
+
+      const timeLeft = getTimeLeft();
+      if (timeLeft === "0:00") break;
+
+      if (mode === "human") {
+        let deadline = msPerWord;
+        const elapsed = (Date.now() - stats.startTime) / 60000;
+        if (elapsed > 0.03 && stats.words > 1) {
+          const ratio = (stats.words / elapsed) / targetWpm;
+          if (ratio < 0.95) deadline *= Math.max(0.1, ratio * ratio);
+          else if (ratio > 1.05) deadline *= Math.min(1.8, ratio);
+        }
+        await typeWordCharByChar(inputEl, word, deadline, false);
+        await yieldMicro();
+      } else if (mode === "burst") {
+        burstWord(inputEl, word);
+        let delay = msPerWord;
+        const elapsed = (Date.now() - stats.startTime) / 60000;
+        if (elapsed > 0.02 && stats.words > 1) {
+          const ratio = (stats.words / elapsed) / targetWpm;
+          if (ratio < 0.95) delay *= Math.max(0.05, ratio);
+          else if (ratio > 1.05) delay *= Math.min(2.0, ratio);
+        }
+        await sleepHR(Math.max(0.3, delay));
+      } else {
+        burstWord(inputEl, word);
+        await yieldMicro();
+      }
+    }
+
+    clearInterval(statsTimer);
+    updateStats();
+    running = false;
+    stopRequested = false;
+    updateUI();
+  }
+
+  // ── Listen for OCR progress from background ──────────────────────
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg.type === "ocr-progress") {
+      ocrLog(`${msg.status} ${msg.progress}%`);
+    }
+  });
+
+  // ── Toggle ───────────────────────────────────────────────────────
+
+  function toggle() {
+    if (running) {
+      stopRequested = true;
+    } else {
+      if (isAntiCheatPage()) {
+        runAntiCheatBot();
+      } else {
+        runNormalBot();
+      }
+    }
+  }
+
+  // ── Init ─────────────────────────────────────────────────────────
+  function init() {
+    if ($("#row1") || $(".speedtest-container") || $("#typingtest") ||
+        window.location.href.includes("anticheat")) {
+      injectOverlay();
+    } else {
+      setTimeout(init, 500);
+    }
+  }
+
+  if (document.readyState === "complete") init();
+  else window.addEventListener("load", init);
+})();
