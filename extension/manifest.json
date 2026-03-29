@@ -16,7 +16,8 @@
     {
       "matches": [
         "*://10fastfingers.com/*",
-        "*://www.10fastfingers.com/*"
+        "*://www.10fastfingers.com/*",
+        "*://beta.10fastfingers.com/*"
       ],
       "js": ["content.js"],
       "css": ["overlay.css"],

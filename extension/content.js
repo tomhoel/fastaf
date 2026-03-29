@@ -1,5 +1,6 @@
 // FastAF — Chrome extension content script for 10fastfingers.com
-// Handles both normal typing tests and image-based anti-cheat tests via OCR.
+// Handles normal typing tests, image-based anti-cheat tests via OCR,
+// and the beta.10fastfingers.com React-based site.
 
 (function () {
   "use strict";
@@ -11,6 +12,7 @@
   let soundEnabled = true;
   let stats = { words: 0, startTime: 0 };
   let ocrReady = true; // No pre-loading needed with API approach
+  const betaSite = window.location.hostname === "beta.10fastfingers.com";
 
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => document.querySelectorAll(s);
@@ -426,6 +428,7 @@
 
   // ── Detect anti-cheat mode ───────────────────────────────────────
   function isAntiCheatPage() {
+    if (betaSite) return false; // beta site has its own normal flow
     const url = window.location.href.toLowerCase();
     if (url.includes("anticheat")) return true;
     // Check for image-based word display (no text spans in #row1)
@@ -439,72 +442,149 @@
 
   // ── Mechanical keyboard sound (Web Audio API) ────────────────────
   let audioCtx = null;
+  let masterCompressor = null;
+  let lastSoundTime = 0;
+  const MIN_SOUND_GAP = 0.012; // prevent overlapping sounds within 12ms
 
   function initAudio() {
     if (audioCtx) return;
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    // master compressor to tame overlapping transients
+    masterCompressor = audioCtx.createDynamicsCompressor();
+    masterCompressor.threshold.setValueAtTime(-18, audioCtx.currentTime);
+    masterCompressor.knee.setValueAtTime(6, audioCtx.currentTime);
+    masterCompressor.ratio.setValueAtTime(8, audioCtx.currentTime);
+    masterCompressor.attack.setValueAtTime(0.001, audioCtx.currentTime);
+    masterCompressor.release.setValueAtTime(0.05, audioCtx.currentTime);
+    masterCompressor.connect(audioCtx.destination);
   }
 
+  // Each profile defines separate letter vs space timbres
   const SOUND_PROFILES = {
-    cherry: { label: "Cherry MX Blue", clickFreq: [600, 900], clickVol: 0.25, clickDur: 0.05, clickQ: 8, noiseVol: 0.15, noiseCut: 2500, thudFreq: 150, thudVol: 0.2, thudDur: 0.04 },
-    buckling: { label: "Buckling Spring", clickFreq: [400, 600], clickVol: 0.35, clickDur: 0.07, clickQ: 4, noiseVol: 0.25, noiseCut: 1800, thudFreq: 100, thudVol: 0.3, thudDur: 0.06 },
-    topre: { label: "Topre 45g", clickFreq: [800, 1200], clickVol: 0.12, clickDur: 0.03, clickQ: 12, noiseVol: 0.06, noiseCut: 3000, thudFreq: 200, thudVol: 0.08, thudDur: 0.025 },
-    box: { label: "Kailh Box Navy", clickFreq: [500, 800], clickVol: 0.4, clickDur: 0.06, clickQ: 6, noiseVol: 0.3, noiseCut: 2000, thudFreq: 120, thudVol: 0.35, thudDur: 0.05 },
+    cherry: {
+      label: "Cherry MX Blue",
+      letter: { freq: 3200, dur: 0.028, vol: 0.13, noiseVol: 0.08, noiseCut: 4500, thudFreq: 180, thudVol: 0.06, thudDur: 0.02 },
+      space:  { freq: 220,  dur: 0.06,  vol: 0.18, noiseVol: 0.14, noiseCut: 1200, thudFreq: 65,  thudVol: 0.2,  thudDur: 0.05 },
+    },
+    buckling: {
+      label: "Buckling Spring",
+      letter: { freq: 2400, dur: 0.04, vol: 0.18, noiseVol: 0.12, noiseCut: 3000, thudFreq: 140, thudVol: 0.1, thudDur: 0.03 },
+      space:  { freq: 180,  dur: 0.08, vol: 0.22, noiseVol: 0.2,  noiseCut: 900,  thudFreq: 55,  thudVol: 0.25, thudDur: 0.07 },
+    },
+    topre: {
+      label: "Topre 45g",
+      letter: { freq: 4800, dur: 0.018, vol: 0.07, noiseVol: 0.04, noiseCut: 6000, thudFreq: 250, thudVol: 0.03, thudDur: 0.015 },
+      space:  { freq: 300,  dur: 0.04,  vol: 0.1,  noiseVol: 0.08, noiseCut: 1800, thudFreq: 80,  thudVol: 0.1,  thudDur: 0.035 },
+    },
+    box: {
+      label: "Kailh Box Navy",
+      letter: { freq: 2800, dur: 0.035, vol: 0.2, noiseVol: 0.15, noiseCut: 3500, thudFreq: 160, thudVol: 0.08, thudDur: 0.025 },
+      space:  { freq: 200,  dur: 0.07,  vol: 0.25, noiseVol: 0.22, noiseCut: 1000, thudFreq: 60,  thudVol: 0.22, thudDur: 0.06 },
+    },
   };
 
   let currentProfile = "cherry";
 
   function playKeySound(isSpace) {
     if (!soundEnabled || !audioCtx) return;
-    const p = SOUND_PROFILES[currentProfile];
     const now = audioCtx.currentTime;
-    const sp = isSpace ? 1.4 : 1.0;
+    // debounce: skip if too close to last sound
+    if (now - lastSoundTime < MIN_SOUND_GAP) return;
+    lastSoundTime = now;
 
-    const clickFreq = p.clickFreq[0] + Math.random() * (p.clickFreq[1] - p.clickFreq[0]);
-    const clickDur = p.clickDur * sp;
-    const osc = audioCtx.createOscillator();
-    const oscGain = audioCtx.createGain();
-    const oscFilter = audioCtx.createBiquadFilter();
-    osc.type = "square";
-    osc.frequency.setValueAtTime(clickFreq, now);
-    osc.frequency.exponentialRampToValueAtTime(clickFreq * 0.2, now + clickDur);
-    oscFilter.type = "bandpass";
-    oscFilter.frequency.setValueAtTime(clickFreq * 1.5, now);
-    oscFilter.Q.setValueAtTime(p.clickQ, now);
-    oscGain.gain.setValueAtTime(p.clickVol * sp, now);
-    oscGain.gain.exponentialRampToValueAtTime(0.001, now + clickDur);
-    osc.connect(oscFilter); oscFilter.connect(oscGain); oscGain.connect(audioCtx.destination);
-    osc.start(now); osc.stop(now + clickDur + 0.01);
+    const dest = masterCompressor || audioCtx.destination;
+    const profile = SOUND_PROFILES[currentProfile];
+    const p = isSpace ? profile.space : profile.letter;
 
-    const noiseDur = 0.035 * sp;
-    const noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * noiseDur, audioCtx.sampleRate);
-    const nd = noiseBuf.getChannelData(0);
-    for (let i = 0; i < nd.length; i++) nd[i] = Math.random() * 2 - 1;
-    const noise = audioCtx.createBufferSource();
-    noise.buffer = noiseBuf;
-    const noiseFilter = audioCtx.createBiquadFilter();
-    noiseFilter.type = "bandpass";
-    noiseFilter.frequency.setValueAtTime(p.noiseCut, now);
-    noiseFilter.Q.setValueAtTime(2, now);
-    const noiseGain = audioCtx.createGain();
-    noiseGain.gain.setValueAtTime(p.noiseVol * sp, now);
-    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + noiseDur);
-    noise.connect(noiseFilter); noiseFilter.connect(noiseGain); noiseGain.connect(audioCtx.destination);
-    noise.start(now);
+    // per-hit pitch randomisation (±8%)
+    const pitchVar = 0.92 + Math.random() * 0.16;
 
-    const thudDur = p.thudDur * sp;
-    const thud = audioCtx.createOscillator();
-    const thudGain = audioCtx.createGain();
-    const thudFilter = audioCtx.createBiquadFilter();
-    thud.type = "sine";
-    thud.frequency.setValueAtTime(p.thudFreq * (isSpace ? 0.7 : 1), now);
-    thud.frequency.exponentialRampToValueAtTime(40, now + thudDur);
-    thudFilter.type = "lowpass";
-    thudFilter.frequency.setValueAtTime(400, now);
-    thudGain.gain.setValueAtTime(p.thudVol * sp, now);
-    thudGain.gain.exponentialRampToValueAtTime(0.001, now + thudDur);
-    thud.connect(thudFilter); thudFilter.connect(thudGain); thudGain.connect(audioCtx.destination);
-    thud.start(now); thud.stop(now + thudDur + 0.01);
+    if (isSpace) {
+      // ── SPACE: deep thump + rattly noise, no click oscillator ──
+      // thud: low sine thump
+      const thud = audioCtx.createOscillator();
+      const thudGain = audioCtx.createGain();
+      const thudFilter = audioCtx.createBiquadFilter();
+      thud.type = "sine";
+      thud.frequency.setValueAtTime(p.thudFreq * pitchVar, now);
+      thud.frequency.exponentialRampToValueAtTime(30, now + p.thudDur);
+      thudFilter.type = "lowpass";
+      thudFilter.frequency.setValueAtTime(250, now);
+      thudGain.gain.setValueAtTime(p.thudVol, now);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, now + p.thudDur);
+      thud.connect(thudFilter); thudFilter.connect(thudGain); thudGain.connect(dest);
+      thud.start(now); thud.stop(now + p.thudDur + 0.01);
+
+      // wide noise burst for spacebar rattle
+      const noiseDur = p.dur;
+      const noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * noiseDur | 0, audioCtx.sampleRate);
+      const nd = noiseBuf.getChannelData(0);
+      for (let i = 0; i < nd.length; i++) nd[i] = (Math.random() * 2 - 1) * (1 - i / nd.length);
+      const noise = audioCtx.createBufferSource();
+      noise.buffer = noiseBuf;
+      const noiseFilter = audioCtx.createBiquadFilter();
+      noiseFilter.type = "lowpass";
+      noiseFilter.frequency.setValueAtTime(p.noiseCut, now);
+      const noiseGain = audioCtx.createGain();
+      noiseGain.gain.setValueAtTime(p.noiseVol, now);
+      noiseGain.gain.exponentialRampToValueAtTime(0.001, now + noiseDur);
+      noise.connect(noiseFilter); noiseFilter.connect(noiseGain); noiseGain.connect(dest);
+      noise.start(now);
+
+      // subtle mid-freq body resonance
+      const body = audioCtx.createOscillator();
+      const bodyGain = audioCtx.createGain();
+      body.type = "triangle";
+      body.frequency.setValueAtTime(p.freq * pitchVar, now);
+      body.frequency.exponentialRampToValueAtTime(100, now + p.dur);
+      bodyGain.gain.setValueAtTime(p.vol * 0.4, now);
+      bodyGain.gain.exponentialRampToValueAtTime(0.001, now + p.dur);
+      body.connect(bodyGain); bodyGain.connect(dest);
+      body.start(now); body.stop(now + p.dur + 0.01);
+    } else {
+      // ── LETTER: short bright click + tiny noise ──
+      // high-pitched click impulse
+      const osc = audioCtx.createOscillator();
+      const oscGain = audioCtx.createGain();
+      const oscFilter = audioCtx.createBiquadFilter();
+      osc.type = "square";
+      osc.frequency.setValueAtTime(p.freq * pitchVar, now);
+      osc.frequency.exponentialRampToValueAtTime(p.freq * 0.3, now + p.dur);
+      oscFilter.type = "highpass";
+      oscFilter.frequency.setValueAtTime(1500, now);
+      oscFilter.Q.setValueAtTime(1.5, now);
+      oscGain.gain.setValueAtTime(p.vol, now);
+      oscGain.gain.exponentialRampToValueAtTime(0.001, now + p.dur);
+      osc.connect(oscFilter); oscFilter.connect(oscGain); oscGain.connect(dest);
+      osc.start(now); osc.stop(now + p.dur + 0.005);
+
+      // very short noise click texture
+      const noiseDur = p.dur * 0.6;
+      const noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * noiseDur | 0, audioCtx.sampleRate);
+      const nd = noiseBuf.getChannelData(0);
+      for (let i = 0; i < nd.length; i++) nd[i] = (Math.random() * 2 - 1) * (1 - i / nd.length);
+      const noise = audioCtx.createBufferSource();
+      noise.buffer = noiseBuf;
+      const noiseFilter = audioCtx.createBiquadFilter();
+      noiseFilter.type = "highpass";
+      noiseFilter.frequency.setValueAtTime(p.noiseCut, now);
+      const noiseGain = audioCtx.createGain();
+      noiseGain.gain.setValueAtTime(p.noiseVol, now);
+      noiseGain.gain.exponentialRampToValueAtTime(0.001, now + noiseDur);
+      noise.connect(noiseFilter); noiseFilter.connect(noiseGain); noiseGain.connect(dest);
+      noise.start(now);
+
+      // subtle bottom-out thud
+      const thud = audioCtx.createOscillator();
+      const thudGain = audioCtx.createGain();
+      thud.type = "sine";
+      thud.frequency.setValueAtTime(p.thudFreq * pitchVar, now);
+      thud.frequency.exponentialRampToValueAtTime(80, now + p.thudDur);
+      thudGain.gain.setValueAtTime(p.thudVol, now);
+      thudGain.gain.exponentialRampToValueAtTime(0.001, now + p.thudDur);
+      thud.connect(thudGain); thudGain.connect(dest);
+      thud.start(now); thud.stop(now + p.thudDur + 0.005);
+    }
   }
 
   // ── Keyboard highlight ───────────────────────────────────────────
@@ -673,41 +753,124 @@
     const wpmEl = el("fastaf-actual-wpm"); if (wpmEl) wpmEl.textContent = actualWpm;
     const wordsEl = el("fastaf-words"); if (wordsEl) wordsEl.textContent = stats.words;
     const accEl = el("fastaf-accuracy"); if (accEl) accEl.textContent = targetWpm;
-    const timer = $("#timer");
-    const timeEl = el("fastaf-time"); if (timeEl) timeEl.textContent = timer ? timer.textContent : "\u2014";
+    const timeEl = el("fastaf-time"); if (timeEl) timeEl.textContent = getTimeLeft();
   }
 
   // ── Typing engine ────────────────────────────────────────────────
 
   function getCurrentWord() {
+    if (betaSite) {
+      // Beta: each char is a <span>, active word chars have class "word-box-active-word"
+      const spans = $$(".word-box-active-word");
+      if (spans.length === 0) return null;
+      let word = "";
+      for (const s of spans) {
+        const t = s.textContent;
+        if (t === " ") break; // space span = end of word
+        word += t;
+      }
+      return word || null;
+    }
     const h = $("#row1 span.highlight");
     return h ? h.textContent : null;
   }
 
   function getTimeLeft() {
+    if (betaSite) {
+      // Beta: timer is in mode-selection-state-root area
+      const modeRoot = $('[data-testid="mode-selection-state-root"]');
+      if (modeRoot) {
+        // Timer is a paragraph sibling after the mode buttons
+        const paras = modeRoot.querySelectorAll("p");
+        for (const p of paras) {
+          if (/^\d{2}:\d{2}$/.test(p.textContent.trim())) return p.textContent.trim();
+        }
+      }
+      // Fallback: search for mm:ss pattern in the typing box header
+      const box = $('[data-testid="TypingBox-root"]');
+      if (box) {
+        const all = box.querySelectorAll("p, span, div");
+        for (const el of all) {
+          if (/^\d{2}:\d{2}$/.test(el.textContent.trim()) && el.children.length === 0) {
+            return el.textContent.trim();
+          }
+        }
+      }
+      return "\u2014";
+    }
     const t = $("#timer");
     return t ? t.textContent : "\u2014";
   }
 
-  // Full keyboard event simulation for anti-cheat evasion
-  function simulateCharRealistic(inputEl, char) {
+  // ── Beta site typing (React-compatible) ───────────────────────────
+  // The beta site is React. It needs two things simultaneously:
+  //   1. keydown events — the site's handlers detect typing + play sounds
+  //   2. execCommand('insertText') — properly mutates the textarea value
+  //      and fires native beforeinput/input events that React picks up
+  //      (unlike setNativeValue which bypasses React's _valueTracker)
+
+  function betaTypeChar(inputEl, char) {
+    inputEl.focus();
     const keyCode = char.charCodeAt(0);
-    // keydown
     inputEl.dispatchEvent(new KeyboardEvent("keydown", {
       key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, bubbles: true, cancelable: true
     }));
-    // keypress
-    inputEl.dispatchEvent(new KeyboardEvent("keypress", {
-      key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, charCode: keyCode, bubbles: true, cancelable: true
-    }));
-    // Set value + input event
-    setNativeValue(inputEl, inputEl.value + char);
-    inputEl.dispatchEvent(new InputEvent("input", { data: char, inputType: "insertText", bubbles: true }));
-    // keyup
+    document.execCommand("insertText", false, char);
     inputEl.dispatchEvent(new KeyboardEvent("keyup", {
       key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, bubbles: true
     }));
+    highlightKey(char);
+    playKeySound(false);
+  }
 
+  function betaTypeSpace(inputEl) {
+    inputEl.focus();
+    inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true, cancelable: true
+    }));
+    document.execCommand("insertText", false, " ");
+    inputEl.dispatchEvent(new KeyboardEvent("keyup", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true
+    }));
+    highlightKey(" ");
+    playKeySound(true);
+  }
+
+  function betaBurstWord(inputEl, word) {
+    inputEl.focus();
+    // Type each char's keydown so the site detects every keystroke
+    for (const ch of word) {
+      const kc = ch.charCodeAt(0);
+      inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+        key: ch, code: `Key${ch.toUpperCase()}`, keyCode: kc, which: kc, bubbles: true, cancelable: true
+      }));
+    }
+    document.execCommand("insertText", false, word);
+    // Space to submit the word
+    inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+      key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true, cancelable: true
+    }));
+    document.execCommand("insertText", false, " ");
+    highlightWord(word);
+    playKeySound(true);
+    stats.words++;
+  }
+
+  // ── Original site typing ────────────────────────────────────────
+  // Full keyboard event simulation for anti-cheat evasion
+  function simulateCharRealistic(inputEl, char) {
+    const keyCode = char.charCodeAt(0);
+    inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+      key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, bubbles: true, cancelable: true
+    }));
+    inputEl.dispatchEvent(new KeyboardEvent("keypress", {
+      key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, charCode: keyCode, bubbles: true, cancelable: true
+    }));
+    setNativeValue(inputEl, inputEl.value + char);
+    inputEl.dispatchEvent(new InputEvent("input", { data: char, inputType: "insertText", bubbles: true }));
+    inputEl.dispatchEvent(new KeyboardEvent("keyup", {
+      key: char, code: `Key${char.toUpperCase()}`, keyCode, which: keyCode, bubbles: true
+    }));
     highlightKey(char);
     playKeySound(false);
   }
@@ -753,7 +916,6 @@
     setNativeValue(inputEl, word);
     inputEl.dispatchEvent(new Event("input", { bubbles: true }));
     highlightWord(word);
-    playKeySound(false);
     inputEl.dispatchEvent(new KeyboardEvent("keydown", {
       key: " ", code: "Space", keyCode: 32, which: 32, bubbles: true
     }));
@@ -762,7 +924,7 @@
     }));
     setNativeValue(inputEl, "");
     inputEl.dispatchEvent(new Event("input", { bubbles: true }));
-    playKeySound(true);
+    playKeySound(true); // single sound per burst — no double-fire
     stats.words++;
   }
 
@@ -778,8 +940,10 @@
 
   async function typeWordCharByChar(inputEl, word, deadlineMs, realistic) {
     const t0 = performance.now();
-    const typeChar = realistic ? simulateCharRealistic : simulateCharFast;
-    const typeSpace = realistic ? simulateSpaceRealistic : simulateSpaceFast;
+    const typeChar = betaSite ? betaTypeChar :
+                     realistic ? simulateCharRealistic : simulateCharFast;
+    const typeSpace = betaSite ? betaTypeSpace :
+                      realistic ? simulateSpaceRealistic : simulateSpaceFast;
 
     for (let i = 0; i < word.length; i++) {
       if (stopRequested) return;
@@ -941,12 +1105,22 @@
     initAudio();
     if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
 
-    const inputEl = $("#inputfield");
+    const inputEl = betaSite
+      ? $('textarea[data-testid="Typing-box-input"]') || $("textarea")
+      : $("#inputfield");
     if (!inputEl) {
-      console.error("FastAF: #inputfield not found");
+      console.error("FastAF: input field not found");
       running = false; updateUI(); return;
     }
 
+    if (betaSite) {
+      // Beta: click the overlay banner or the word box to activate the textarea
+      const banner = $('[data-testid="InactiveBanner"]');
+      const wordBox = $('[data-testid="WordBox-root"]');
+      if (banner) banner.click();
+      else if (wordBox) wordBox.click();
+      await sleepHR(100);
+    }
     inputEl.focus();
     inputEl.click();
 
@@ -963,7 +1137,9 @@
       }
 
       const timeLeft = getTimeLeft();
-      if (timeLeft === "0:00") break;
+      if (timeLeft === "0:00" || timeLeft === "00:00") break;
+
+      const burst = betaSite ? betaBurstWord : burstWord;
 
       if (mode === "human") {
         let deadline = msPerWord;
@@ -976,7 +1152,7 @@
         await typeWordCharByChar(inputEl, word, deadline, false);
         await yieldMicro();
       } else if (mode === "burst") {
-        burstWord(inputEl, word);
+        burst(inputEl, word);
         let delay = msPerWord;
         const elapsed = (Date.now() - stats.startTime) / 60000;
         if (elapsed > 0.02 && stats.words > 1) {
@@ -986,7 +1162,7 @@
         }
         await sleepHR(Math.max(0.3, delay));
       } else {
-        burstWord(inputEl, word);
+        burst(inputEl, word);
         await yieldMicro();
       }
     }
@@ -1022,7 +1198,8 @@
   // ── Init ─────────────────────────────────────────────────────────
   function init() {
     if ($("#row1") || $(".speedtest-container") || $("#typingtest") ||
-        window.location.href.includes("anticheat")) {
+        window.location.href.includes("anticheat") ||
+        $('[data-testid="TypingTest-root"]') || $('[data-testid="WordBox-root"]')) {
       injectOverlay();
     } else {
       setTimeout(init, 500);
