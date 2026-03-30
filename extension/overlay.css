@@ -123,11 +123,26 @@
   border: 2px solid #0a0a0a;
 }
 
-#fastaf-wpm-value {
-  font-size: 11px;
-  color: #a3a3a3;
-  min-width: 24px;
+#fastaf-wpm-input {
+  width: 52px;
+  font-size: 12px;
+  color: #e0e0e0;
+  background: #1a1a2e;
+  border: 1px solid #333;
+  border-radius: 4px;
+  padding: 2px 4px;
+  text-align: center;
   font-variant-numeric: tabular-nums;
+  outline: none;
+  -moz-appearance: textfield;
+}
+#fastaf-wpm-input::-webkit-inner-spin-button,
+#fastaf-wpm-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+#fastaf-wpm-input:focus {
+  border-color: #3b82f6;
 }
 
 #fastaf-mode-hint {

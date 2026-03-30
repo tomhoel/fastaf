@@ -69,8 +69,25 @@
   // and decode the words. 10fastfingers renders words as a simple
   // single-line image with clear dark text on light background.
 
+  function ensureOcrUI() {
+    if ($("#fastaf-ocr-status")) return;
+    const anchor = $("#fastaf-stats") || $("#fastaf-btn");
+    if (!anchor) return;
+    const ocrDiv = document.createElement("div");
+    ocrDiv.id = "fastaf-ocr-status";
+    ocrDiv.style.cssText = "color:#3b82f6;font-size:11px;padding:4px 8px;text-align:center;";
+    anchor.after(ocrDiv);
+    const manualTa = document.createElement("textarea");
+    manualTa.id = "fastaf-manual-words";
+    manualTa.placeholder = "If OCR fails: read the image words, paste here, click START";
+    manualTa.rows = 2;
+    manualTa.style.cssText = "width:100%;font-size:11px;padding:4px;margin-top:4px;background:#1a1a2e;color:#e0e0e0;border:1px solid #333;border-radius:4px;resize:vertical;";
+    ocrDiv.after(manualTa);
+  }
+
   function ocrLog(msg) {
     console.log(`[FastAF OCR] ${msg}`);
+    ensureOcrUI();
     const el = $("#fastaf-ocr-status");
     if (el) el.textContent = msg;
   }
@@ -631,8 +648,8 @@
       </div>
       <div id="fastaf-wpm-row">
         <label id="fastaf-wpm-label">WPM</label>
-        <input id="fastaf-wpm-slider" type="range" min="20" max="2500" value="100">
-        <span id="fastaf-wpm-value">100</span>
+        <input id="fastaf-wpm-slider" type="range" min="20" max="1000" value="100">
+        <input id="fastaf-wpm-input" type="number" min="20" max="1000" value="100">
       </div>
       <div id="fastaf-mode-hint"></div>
       <button id="fastaf-btn">START</button>
@@ -677,19 +694,21 @@
     });
 
     const slider = $("#fastaf-wpm-slider");
-    const valSpan = $("#fastaf-wpm-value");
+    const wpmInput = $("#fastaf-wpm-input");
     const modeHint = $("#fastaf-mode-hint");
 
-    function updateSliderUI() {
-      targetWpm = parseInt(slider.value, 10);
-      valSpan.textContent = targetWpm;
+    function setWpm(val) {
+      targetWpm = Math.max(20, Math.min(1000, parseInt(val, 10) || 100));
+      slider.value = targetWpm;
+      wpmInput.value = targetWpm;
       const accEl = $("#fastaf-accuracy");
       if (accEl) accEl.textContent = targetWpm;
       if (targetWpm <= 500) modeHint.textContent = "";
-      else if (targetWpm <= 1200) { modeHint.textContent = "BURST MODE"; modeHint.style.color = "#f59e0b"; }
-      else { modeHint.textContent = "LUDICROUS MODE"; modeHint.style.color = "#ef4444"; }
+      else { modeHint.textContent = "BURST MODE"; modeHint.style.color = "#f59e0b"; }
     }
-    slider.addEventListener("input", updateSliderUI);
+    slider.addEventListener("input", () => setWpm(slider.value));
+    wpmInput.addEventListener("change", () => setWpm(wpmInput.value));
+    wpmInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { setWpm(wpmInput.value); e.preventDefault(); } });
 
     $("#fastaf-sound-cb").addEventListener("change", (e) => { soundEnabled = e.target.checked; });
     $("#fastaf-switch-select").addEventListener("change", (e) => { currentProfile = e.target.value; });
@@ -1125,7 +1144,7 @@
     inputEl.click();
 
     const msPerWord = 60000 / targetWpm;
-    const mode = targetWpm <= 500 ? "human" : targetWpm <= 1200 ? "burst" : "ludicrous";
+    const mode = targetWpm <= 500 ? "human" : "burst";
     const statsTimer = setInterval(updateStats, 200);
 
     while (!stopRequested) {
@@ -1151,7 +1170,7 @@
         }
         await typeWordCharByChar(inputEl, word, deadline, false);
         await yieldMicro();
-      } else if (mode === "burst") {
+      } else {
         burst(inputEl, word);
         let delay = msPerWord;
         const elapsed = (Date.now() - stats.startTime) / 60000;
@@ -1161,9 +1180,224 @@
           else if (ratio > 1.05) delay *= Math.min(2.0, ratio);
         }
         await sleepHR(Math.max(0.3, delay));
+      }
+    }
+
+    clearInterval(statsTimer);
+    updateStats();
+    running = false;
+    stopRequested = false;
+    updateUI();
+
+    // Beta: after the test, watch for anti-cheat notification/modal
+    if (betaSite && !stopRequested) {
+      ocrLog("Watching for anti-cheat popup...");
+      // Wait for either the modal or the "Open AntiCheat" button
+      const deadline = Date.now() + 10000;
+      while (Date.now() < deadline) {
+        if (hasBetaAntiCheat()) {
+          ocrLog("Anti-cheat detected — starting automatically...");
+          await sleepHR(500);
+          runBetaAntiCheat();
+          break;
+        }
+        await sleepHR(300);
+      }
+    }
+  }
+
+  // ── Beta anti-cheat handler ──────────────────────────────────────
+  // After a fast test on the beta site, a modal pops up with an image
+  // of words to type. We OCR the image and type the words.
+
+  async function waitForElement(selector, timeout = 10000) {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      const el = $(selector);
+      if (el) return el;
+      await sleepHR(200);
+    }
+    return null;
+  }
+
+  async function runBetaAntiCheat() {
+    running = true;
+    stopRequested = false;
+    updateUI();
+    initAudio();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+
+    ocrLog("Beta anti-cheat: looking for modal...");
+
+    // If modal isn't open yet, find and click the "Open AntiCheat Test" button
+    if (!$('[data-testid="AntiCheatModal-root"]')) {
+      ocrLog("Modal not open — looking for Open button...");
+      const allBtns = $$('button, [data-testid="Button-root"]');
+      for (const b of allBtns) {
+        if (/anti.?cheat/i.test(b.textContent)) {
+          ocrLog(`Clicking: "${b.textContent.trim()}"...`);
+          b.click();
+          await sleepHR(1000);
+          break;
+        }
+      }
+    }
+
+    // Wait for the anti-cheat modal
+    const modal = await waitForElement('[data-testid="AntiCheatModal-root"]', 8000);
+    if (!modal) {
+      ocrLog("Anti-cheat modal not found");
+      running = false; updateUI(); return;
+    }
+    ocrLog("Modal found");
+
+    // Extract target WPM from stats text (e.g. "140 WPM, Norsk, Normal, ...")
+    const statsText = modal.querySelector('[data-testid="Text-root"]');
+    let antiCheatWpm = targetWpm;
+    if (statsText) {
+      const wpmMatch = statsText.textContent.match(/(\d+)\s*WPM/i);
+      if (wpmMatch) {
+        antiCheatWpm = parseInt(wpmMatch[1], 10);
+        ocrLog(`Target: ${antiCheatWpm} WPM`);
+      }
+    }
+
+    // Wait for the word image to appear (blob URL is generated async)
+    ocrLog("Waiting for word image...");
+    let wordImg = null;
+    for (let attempt = 0; attempt < 30; attempt++) {
+      // Check for img with a src (blob: or http)
+      const imgs = modal.querySelectorAll('img');
+      for (const img of imgs) {
+        if (img.src && (img.src.startsWith("blob:") || img.src.startsWith("data:") || img.src.includes("generate_word"))) {
+          wordImg = img;
+          break;
+        }
+      }
+      // Also check for any img inside the typing box
+      if (!wordImg) {
+        wordImg = modal.querySelector('[data-testid="AntiCheatTypingBox-root"] img') ||
+                  modal.querySelector('[data-testid="Box-root"] img');
+      }
+      // Also check for canvas (some sites render words on canvas)
+      if (!wordImg) {
+        const canvas = modal.querySelector('canvas');
+        if (canvas) {
+          ocrLog("Found canvas element — using as image source");
+          wordImg = canvas;
+          break;
+        }
+      }
+      if (wordImg) break;
+      await sleepHR(500);
+    }
+    if (!wordImg) {
+      // Debug: log what IS in the modal
+      const allEls = modal.querySelectorAll('*');
+      const tags = {};
+      for (const el of allEls) tags[el.tagName] = (tags[el.tagName] || 0) + 1;
+      console.log("[FastAF] Modal children:", tags);
+      console.log("[FastAF] Modal HTML preview:", modal.innerHTML.substring(0, 500));
+      ocrLog("No word image found — paste words manually, then click START");
+      running = false; updateUI(); return;
+    }
+    ocrLog(`Image found: ${(wordImg.src || "canvas").substring(0, 60)}`);
+
+    // Wait for image to fully load if it's an img element
+    if (wordImg.tagName === "IMG" && !wordImg.complete) {
+      ocrLog("Waiting for image to load...");
+      await new Promise(r => { wordImg.onload = r; setTimeout(r, 5000); });
+    }
+
+    // Find the anti-cheat input
+    const acInput = modal.querySelector('[data-testid="AntiCheatTyping-box-input"]') ||
+                    modal.querySelector('input');
+    if (!acInput) {
+      ocrLog("No input field in modal");
+      running = false; updateUI(); return;
+    }
+
+    // Check for manually entered words first
+    const manualEl = $("#fastaf-manual-words");
+    let words = null;
+
+    if (manualEl && manualEl.value.trim().length > 3) {
+      words = manualEl.value.trim().split(/\s+/).filter(w => w.length > 0);
+      ocrLog(`Using ${words.length} manually entered words`);
+    } else {
+      // OCR the image
+      ocrLog("Running OCR on anti-cheat image...");
+      words = await ocrFromImage(wordImg);
+    }
+
+    if (!words || words.length === 0) {
+      ocrLog("OCR failed — paste the words in the box above, then click START");
+      running = false; updateUI(); return;
+    }
+
+    ocrLog(`Ready: ${words.length} words — typing at ~${antiCheatWpm} WPM`);
+
+    // Focus and click the input
+    acInput.focus();
+    acInput.click();
+    await sleepHR(200);
+
+    // Type the words
+    const fullText = words.join(" ");
+    const totalChars = fullText.length;
+    const totalTimeMs = (words.length / antiCheatWpm) * 60000;
+    const baseCharDelay = totalTimeMs / totalChars;
+
+    stats = { words: 0, startTime: Date.now() };
+    const statsTimer = setInterval(updateStats, 300);
+
+    for (let i = 0; i < fullText.length; i++) {
+      if (stopRequested) break;
+      const char = fullText[i];
+      await sleepHR(humanDelay(baseCharDelay));
+
+      // Use execCommand + keydown for React compatibility
+      acInput.focus();
+      const keyCode = char.charCodeAt(0);
+      acInput.dispatchEvent(new KeyboardEvent("keydown", {
+        key: char === " " ? " " : char,
+        code: char === " " ? "Space" : `Key${char.toUpperCase()}`,
+        keyCode: char === " " ? 32 : keyCode,
+        which: char === " " ? 32 : keyCode,
+        bubbles: true, cancelable: true
+      }));
+      document.execCommand("insertText", false, char);
+      acInput.dispatchEvent(new KeyboardEvent("keyup", {
+        key: char === " " ? " " : char,
+        code: char === " " ? "Space" : `Key${char.toUpperCase()}`,
+        keyCode: char === " " ? 32 : keyCode,
+        which: char === " " ? 32 : keyCode,
+        bubbles: true
+      }));
+
+      highlightKey(char);
+      if (char === " ") {
+        playKeySound(true);
+        stats.words++;
       } else {
-        burst(inputEl, word);
-        await yieldMicro();
+        playKeySound(false);
+      }
+    }
+    stats.words++; // last word
+
+    if (!stopRequested) {
+      ocrLog("Done typing — clicking Finish...");
+      await sleepHR(300);
+
+      // Click the Finish button inside the modal
+      const finishBtn = [...modal.querySelectorAll('[data-testid="Button-root"]')].find(
+        b => b.textContent.trim() === "Finish"
+      );
+      if (finishBtn) {
+        finishBtn.click();
+        ocrLog("Clicked Finish!");
+      } else {
+        ocrLog("Finish button not found — click it manually");
       }
     }
 
@@ -1183,11 +1417,30 @@
 
   // ── Toggle ───────────────────────────────────────────────────────
 
+  function hasBetaAntiCheat() {
+    if (!betaSite) return false;
+    // Check for the modal itself
+    if ($('[data-testid="AntiCheatModal-root"]')) return true;
+    // Check for the "Open AntiCheat Test" button in a notification
+    const btns = $$('[data-testid="Button-root"]');
+    for (const b of btns) {
+      if (/anti.?cheat/i.test(b.textContent)) return true;
+    }
+    // Check for any notification mentioning anti-cheat
+    const alerts = $$('[role="alert"], [class*="notification"], [class*="toast"]');
+    for (const a of alerts) {
+      if (/anti.?cheat/i.test(a.textContent)) return true;
+    }
+    return false;
+  }
+
   function toggle() {
     if (running) {
       stopRequested = true;
     } else {
-      if (isAntiCheatPage()) {
+      if (hasBetaAntiCheat()) {
+        runBetaAntiCheat();
+      } else if (isAntiCheatPage()) {
         runAntiCheatBot();
       } else {
         runNormalBot();
