@@ -9,6 +9,7 @@
   let running = false;
   let stopRequested = false;
   let targetWpm = 100;
+  let targetAccuracy = 95; // % of words typed correctly; rest get one wrong char submitted
   let soundEnabled = true;
   let stats = { words: 0, startTime: 0 };
   let ocrReady = true; // No pre-loading needed with API approach
@@ -639,6 +640,12 @@
         <input id="fastaf-wpm-slider" type="range" min="20" max="1000" value="100">
         <input id="fastaf-wpm-input" type="number" min="20" max="1000" value="100">
       </div>
+      <div id="fastaf-acc-row">
+        <label id="fastaf-acc-label">ACC</label>
+        <input id="fastaf-acc-slider" type="range" min="80" max="100" value="95">
+        <input id="fastaf-acc-input" type="number" min="80" max="100" value="95">
+        <span id="fastaf-acc-pct">%</span>
+      </div>
       <div id="fastaf-mode-hint"></div>
       <button id="fastaf-btn">START</button>
       ${antiCheat ? `<div id="fastaf-ocr-status">Anti-cheat mode</div>
@@ -697,6 +704,17 @@
     slider.addEventListener("input", () => setWpm(slider.value));
     wpmInput.addEventListener("change", () => setWpm(wpmInput.value));
     wpmInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { setWpm(wpmInput.value); e.preventDefault(); } });
+
+    const accSlider = $("#fastaf-acc-slider");
+    const accInput = $("#fastaf-acc-input");
+    function setAcc(val) {
+      targetAccuracy = Math.max(80, Math.min(100, parseInt(val, 10) || 95));
+      accSlider.value = targetAccuracy;
+      accInput.value = targetAccuracy;
+    }
+    accSlider.addEventListener("input", () => setAcc(accSlider.value));
+    accInput.addEventListener("change", () => setAcc(accInput.value));
+    accInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { setAcc(accInput.value); e.preventDefault(); } });
 
     $("#fastaf-sound-cb").addEventListener("change", (e) => { soundEnabled = e.target.checked; });
     $("#fastaf-switch-select").addEventListener("change", (e) => { currentProfile = e.target.value; });
@@ -935,6 +953,31 @@
     stats.words++;
   }
 
+  // Returns a plausible adjacent key for `ch` based on the keyboard layout
+  function wrongChar(ch) {
+    const c = ch.toLowerCase();
+    for (let r = 0; r < KB_ROWS.length; r++) {
+      const col = KB_ROWS[r].indexOf(c);
+      if (col === -1) continue;
+      const candidates = [];
+      if (col > 0) candidates.push(KB_ROWS[r][col - 1]);
+      if (col < KB_ROWS[r].length - 1) candidates.push(KB_ROWS[r][col + 1]);
+      // row above (offset stagger: same col and col+1)
+      if (r > 0) {
+        if (col < KB_ROWS[r - 1].length) candidates.push(KB_ROWS[r - 1][col]);
+        if (col + 1 < KB_ROWS[r - 1].length) candidates.push(KB_ROWS[r - 1][col + 1]);
+      }
+      // row below
+      if (r < KB_ROWS.length - 1) {
+        if (col < KB_ROWS[r + 1].length) candidates.push(KB_ROWS[r + 1][col]);
+        if (col + 1 < KB_ROWS[r + 1].length) candidates.push(KB_ROWS[r + 1][col + 1]);
+      }
+      if (candidates.length) return candidates[Math.floor(Math.random() * candidates.length)];
+    }
+    // Fallback for chars not in the layout
+    return "etaoins"[Math.floor(Math.random() * 7)];
+  }
+
   function humanDelay(baseMs) {
     const variance = baseMs < 5 ? 0.02 : baseMs < 15 ? 0.08 : 0.15;
     const u1 = Math.random(), u2 = Math.random();
@@ -952,13 +995,18 @@
     const typeSpace = betaSite ? betaTypeSpace :
                       realistic ? simulateSpaceRealistic : simulateSpaceFast;
 
+    // Randomly introduce one wrong character to hit the target accuracy
+    const makeTypo = word.length > 1 && Math.random() * 100 >= targetAccuracy;
+    // Pick a position that isn't the first char (first char wrong looks too odd)
+    const typoAt = makeTypo ? 1 + Math.floor(Math.random() * (word.length - 1)) : -1;
+
     for (let i = 0; i < word.length; i++) {
       if (stopRequested) return;
       const remaining = deadlineMs - (performance.now() - t0);
       const charsLeft = word.length - i + 1;
       const adjustedBase = Math.max(0.5, remaining / charsLeft);
       await sleepHR(humanDelay(adjustedBase));
-      typeChar(inputEl, word[i]);
+      typeChar(inputEl, i === typoAt ? wrongChar(word[i]) : word[i]);
     }
 
     if (stopRequested) return;
@@ -1037,29 +1085,35 @@
     if (statusEl) { statusEl.textContent = `Ready: ${words.length} words`; statusEl.style.color = "#22c55e"; }
 
     // Anti-cheat mode: type ALL words into the textarea, then submit with TAB + ENTER
-    const fullText = words.join(" ");
     ocrLog(`Typing ${words.length} words into textarea...`);
 
     const statsTimer = setInterval(updateStats, 300);
     stats.startTime = Date.now();
 
-    // Type the full text character by character at target WPM
-    const totalChars = fullText.length;
-    const totalTimeMs = (words.length / targetWpm) * 60000;
+    const totalChars = words.reduce((s, w) => s + w.length, 0) + words.length - 1;
+    const grossWpm = targetWpm / (targetAccuracy / 100);
+    const totalTimeMs = (words.length / grossWpm) * 60000;
     const baseCharDelay = totalTimeMs / totalChars;
 
-    for (let i = 0; i < fullText.length; i++) {
+    for (let wi = 0; wi < words.length; wi++) {
       if (stopRequested) break;
+      const word = words[wi];
 
-      const char = fullText[i];
-      const delay = humanDelay(baseCharDelay);
-      await sleepHR(delay);
+      // Decide once per word whether to introduce a typo
+      const makeTypo = word.length > 1 && Math.random() * 100 >= targetAccuracy;
+      const typoAt = makeTypo ? 1 + Math.floor(Math.random() * (word.length - 1)) : -1;
 
-      // Type with realistic events
-      simulateCharRealistic(inputEl, char);
+      for (let i = 0; i < word.length; i++) {
+        if (stopRequested) break;
+        await sleepHR(humanDelay(baseCharDelay));
+        simulateCharRealistic(inputEl, i === typoAt ? wrongChar(word[i]) : word[i]);
+      }
 
-      // Track words (count spaces)
-      if (char === " ") stats.words++;
+      if (wi < words.length - 1) {
+        await sleepHR(humanDelay(baseCharDelay));
+        simulateCharRealistic(inputEl, " ");
+        stats.words++;
+      }
     }
     stats.words++; // last word has no trailing space
 
@@ -1131,7 +1185,11 @@
     inputEl.focus();
     inputEl.click();
 
-    const msPerWord = 60000 / targetWpm;
+    // The site measures net WPM (correct words only), so we must type faster
+    // to compensate for words that will be wrong. At 95% accuracy, type at
+    // targetWpm / 0.95 gross WPM so the displayed result equals targetWpm.
+    const grossWpm = targetWpm / (targetAccuracy / 100);
+    const msPerWord = 60000 / grossWpm;
     const mode = targetWpm <= 500 ? "human" : "burst";
     const statsTimer = setInterval(updateStats, 200);
 
@@ -1152,7 +1210,7 @@
         let deadline = msPerWord;
         const elapsed = (Date.now() - stats.startTime) / 60000;
         if (elapsed > 0.03 && stats.words > 1) {
-          const ratio = (stats.words / elapsed) / targetWpm;
+          const ratio = (stats.words / elapsed) / grossWpm;
           if (ratio < 0.95) deadline *= Math.max(0.1, ratio * ratio);
           else if (ratio > 1.05) deadline *= Math.min(1.8, ratio);
         }
@@ -1163,7 +1221,7 @@
         let delay = msPerWord;
         const elapsed = (Date.now() - stats.startTime) / 60000;
         if (elapsed > 0.02 && stats.words > 1) {
-          const ratio = (stats.words / elapsed) / targetWpm;
+          const ratio = (stats.words / elapsed) / grossWpm;
           if (ratio < 0.95) delay *= Math.max(0.05, ratio);
           else if (ratio > 1.05) delay *= Math.min(2.0, ratio);
         }
