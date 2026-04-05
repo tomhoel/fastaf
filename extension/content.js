@@ -301,7 +301,7 @@
       }
     }
 
-    // Debug: show captured image in the overlay
+    // Debug: show raw captured image in the overlay before preprocessing
     let rawBase64;
     try {
       rawBase64 = canvas.toDataURL("image/png");
@@ -322,12 +322,27 @@
 
     ocrLog(`Image captured: ${Math.round(rawBase64.length / 1024)}KB`);
 
+    // ── Preprocessing: isolate dark text from gray shadows ──
+    // The anti-cheat image has two pixel populations: true black text (~gray 0–9)
+    // and gray shadow copies (~gray 110–120). A threshold of 80 sits in the valley
+    // between them, keeping only the real strokes and turning shadows white.
+    {
+      const id = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const d = id.data;
+      for (let i = 0; i < d.length; i += 4) {
+        const gray = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+        const v = gray < 80 ? 0 : 255;
+        d[i] = d[i + 1] = d[i + 2] = v;
+      }
+      ctx.putImageData(id, 0, 0);
+    }
+
     // ── Attempt 1: Bundled Tesseract via offscreen document ──
     ocrLog("Trying Tesseract (bundled)...");
     try {
       const response = await chrome.runtime.sendMessage({
         type: "ocr-request",
-        imageData: rawBase64,
+        imageData: canvas.toDataURL("image/png"),
       });
       console.log("[FastAF] Tesseract response:", response);
 
@@ -393,33 +408,6 @@
           console.log(`[FastAF] OCR.space fetch failed:`, e.message);
         }
       }
-    }
-
-    // ── Attempt 3: Tesseract with high-contrast B&W ──
-    ocrLog("Trying Tesseract with B&W preprocessing...");
-    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const px = imageData.data;
-    for (let i = 0; i < px.length; i += 4) {
-      const gray = px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114;
-      const bw = gray < 140 ? 0 : 255;
-      px[i] = px[i + 1] = px[i + 2] = bw;
-    }
-    ctx.putImageData(imageData, 0, 0);
-
-    try {
-      const bwResponse = await chrome.runtime.sendMessage({
-        type: "ocr-request",
-        imageData: canvas.toDataURL("image/png"),
-      });
-      console.log("[FastAF] Tesseract B&W response:", bwResponse);
-
-      if (bwResponse && bwResponse.success && bwResponse.text && bwResponse.text.trim().length > 2) {
-        ocrLog(`Tesseract B&W: "${bwResponse.text.trim().substring(0, 60)}"`);
-        const words = parseOcrText(bwResponse.text);
-        if (words && words.length > 0) return words;
-      }
-    } catch (e) {
-      console.log("[FastAF] Tesseract B&W failed:", e.message);
     }
 
     ocrLog("All OCR failed — paste words in the box above");
